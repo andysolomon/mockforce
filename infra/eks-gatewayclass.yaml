@@ -1,0 +1,59 @@
+# GatewayClass `alb` for stage `eks`: the class the eks profile in
+# infra/stage-profile.ts names, so the AWS Load Balancer Controller (v3.3.0)
+# turns the stack's Gateway and HTTPRoute into an ALB. No stack or package
+# script applies this file. Apply it by hand after the controller is
+# running (README, "EKS (not provisioned)"):
+#
+#   kubectl --context "$EKS_KUBE_CONTEXT" apply -f infra/eks-gatewayclass.yaml
+#
+# Everything here lives in kube-system, beside the controller, not in the
+# app namespace: `pnpm infra:eks:down` deletes the app namespace and must not
+# take the class's configuration with it.
+#
+# Adapted from fem-kubernetes manifests/day-two/k8s/cluster-setup/alb-gatewayclass.yaml.
+# fem's TargetGroupConfiguration names its app Service through
+# `targetReference`, which ties it to the app namespace. This one has no
+# `targetReference` and is the class's default instead
+# (`defaultTargetGroupConfiguration`), so every Service an HTTPRoute on this
+# class points at gets `ip` targets.
+apiVersion: gateway.k8s.aws/v1beta1
+kind: LoadBalancerConfiguration
+metadata:
+  name: alb-internet-facing
+  namespace: kube-system
+spec:
+  # The ALB gets a public DNS name. The default is `internal` (VPC only).
+  scheme: internet-facing
+  # Must be in this LoadBalancerConfiguration's namespace.
+  defaultTargetGroupConfiguration:
+    name: alb-target-ip
+---
+apiVersion: gateway.k8s.aws/v1beta1
+kind: TargetGroupConfiguration
+metadata:
+  name: alb-target-ip
+  namespace: kube-system
+spec:
+  # No targetReference: a TargetGroupConfiguration that has one can't be a
+  # default, and the controller fails the Gateway if it is used as one.
+  defaultConfiguration:
+    # The ALB sends traffic straight to pod IPs (VPC CNI), so the app's
+    # ClusterIP Service is enough. `instance`, the controller's default,
+    # would need a NodePort Service behind the route.
+    targetType: ip
+    # The app's readiness endpoint. It fails first on shutdown, so the ALB
+    # stops sending traffic before the pod exits.
+    healthCheckConfig:
+      healthCheckPath: /readyz
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: alb
+spec:
+  controllerName: gateway.k8s.aws/alb
+  parametersRef:
+    group: gateway.k8s.aws
+    kind: LoadBalancerConfiguration
+    name: alb-internet-facing
+    namespace: kube-system

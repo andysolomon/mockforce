@@ -1,0 +1,29 @@
+# StorageClass `gp3` for stage `eks`: the class the eks profile in
+# infra/stage-profile.ts names on the Postgres Cluster
+# (`spec.storage.storageClass`), so its PVC becomes a gp3 EBS volume. No
+# stack or package script applies this file. Install the EBS CSI driver add-on
+# first, then apply it by hand (README, "EKS (not provisioned)"):
+#
+#   kubectl --context "$EKS_KUBE_CONTEXT" apply -f infra/eks-storageclass.yaml
+#
+# A StorageClass is cluster-scoped, so `pnpm infra:eks:down`, which deletes
+# the app namespace, leaves it in place.
+#
+# From fem-kubernetes manifests/day-two/k8s/cluster-setup/gp3-storageclass.yaml.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3
+  annotations:
+    # PVCs that name no class get gp3 too, instead of the in-tree gp2 class.
+    # The stack's Postgres Cluster names gp3 itself, so it doesn't rely on this.
+    storageclass.kubernetes.io/is-default-class: "true"
+# The EBS CSI driver (the `aws-ebs-csi-driver` EKS add-on). EKS's `gp2` class
+# uses the old in-tree provisioner, which can't create gp3 volumes.
+provisioner: ebs.csi.aws.com
+# Create the volume once the pod is scheduled, in that node's availability
+# zone. An EBS volume attaches only to a node in its own zone, and
+# `Immediate` could pick a zone the pod can't run in.
+volumeBindingMode: WaitForFirstConsumer
+parameters:
+  type: gp3
