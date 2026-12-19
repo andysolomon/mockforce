@@ -1,0 +1,25 @@
+# An EKS cluster for stage `eks`. Nothing in this repo creates it: no package
+# script or installer runs eksctl. When you are ready to pay for it:
+#
+#   eksctl create cluster -f infra/eks-cluster.yaml
+#   export EKS_KUBE_CONTEXT=<the context eksctl wrote; kubectl config get-contexts>
+#
+# Delete it with `eksctl delete cluster -f infra/eks-cluster.yaml`.
+# `pnpm infra:eks:down` removes the app's objects only, never the cluster.
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+metadata:
+  # The app's `name` in infra/app.config.ts. `pnpm init:app` does not rewrite
+  # this file, so change it here when you rename the app.
+  name: kind-app
+  # CHANGE ME: the AWS region to create the cluster in.
+  region: us-west-2
+iam:
+  withOIDC: true
+managedNodeGroups:
+  - name: ng-1
+    # 2 vCPU / 4 GiB, amd64 (the default EKS_ARCHITECTURE).
+    instanceType: t3.medium
+    desiredCapacity: 2
+    minSize: 2
+    maxSize: 2

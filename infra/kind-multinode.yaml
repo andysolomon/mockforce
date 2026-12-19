@@ -1,0 +1,42 @@
+# Opt-in: one control-plane and two workers, for rehearsing a node drain
+# (README "Draining a node"). Nothing in package.json or infra/*.ts reads this
+# file, and `pnpm infra:up` / `pnpm infra:prod` never create it. Create it by
+# hand, with a name that is not prod, readaloud or miniplan:
+#
+#   kind create cluster --name <n> --config infra/kind-multinode.yaml
+#
+# kind names the kube context kind-<n>. Deploy into it with stage prod and
+# PROD_KIND_CLUSTER=<n>. The shared one-node cluster stays infra/kind-prod.yaml.
+#
+# Differences from infra/kind-prod.yaml:
+# - Two `role: worker` nodes. kind taints the control-plane NoSchedule, so the
+#   app's pods land on the workers, and draining one leaves the other to run
+#   the replacements.
+# - The kubelet evictionHard patch is at cluster level, not on the
+#   control-plane node, so every node gets the same signals
+#   (https://kind.sigs.k8s.io/docs/user/configuration/#kubeadm-config-patches).
+#   The values are kind-prod.yaml's.
+# - containerd reads per-registry hosts.toml files from /etc/containerd/certs.d.
+#   That is the patch Alchemy's LocalCluster adds for stage live and the first
+#   step of https://kind.sigs.k8s.io/docs/user/local-registry/. It lets the
+#   nodes pull localhost:<port>/... from a registry container on the kind
+#   network, so a rehearsal can push to PROD_REGISTRY=localhost:<port> instead
+#   of ghcr.io. Pulls from ghcr.io (kind-prod's default) work without it.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: multinode
+containerdConfigPatches:
+  - |-
+    [plugins."io.containerd.grpc.v1.cri".registry]
+      config_path = "/etc/containerd/certs.d"
+kubeadmConfigPatches:
+  - |
+    apiVersion: kubelet.config.k8s.io/v1beta1
+    kind: KubeletConfiguration
+    evictionHard:
+      memory.available: "500Mi"
+      nodefs.available: "1Gi"
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker

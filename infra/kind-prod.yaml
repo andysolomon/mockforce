@@ -1,0 +1,27 @@
+# One shared kind cluster for `alchemy deploy --stage prod`.
+# Create it once. Do not create another cluster per app.
+#
+#   kind create cluster --config infra/kind-prod.yaml
+#
+# kind names the kube context kind-<name>, so this file's context is kind-prod.
+# `kind create cluster --name prod` is the same cluster without the kubelet patch.
+#
+# The patch is kind's kubeadmConfigPatches form
+# (https://kind.sigs.k8s.io/docs/user/configuration/#kubeadm-config-patches)
+# with the kubelet evictionHard signals from
+# https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/
+# kind's own example config sets nodefs.available to "0%", which turns disk
+# eviction off. This file does not copy that.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: prod
+nodes:
+  # kind's default is one control-plane node and no workers.
+  - role: control-plane
+    kubeadmConfigPatches:
+      - |
+        apiVersion: kubelet.config.k8s.io/v1beta1
+        kind: KubeletConfiguration
+        evictionHard:
+          memory.available: "500Mi"
+          nodefs.available: "1Gi"
