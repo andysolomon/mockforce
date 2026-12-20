@@ -3,13 +3,59 @@ import * as Effect from 'effect/Effect'
 import type { AppConfig } from './app.config.ts'
 import type { AppCluster } from './cluster.ts'
 import type { ResolvedSecrets } from './secrets.ts'
-import type { Workload } from './workload.ts'
+import { APP_GRPC_PORT, type Workload } from './workload.ts'
 
 /** Pinned. `latest` would let a restart change the tunnel client. */
 const TUNNEL_IMAGE = 'cloudflare/cloudflared:2026.11.1'
 /** `/ready` for probes, `/quicktunnel` for the public hostname. */
 const TUNNEL_METRICS_PORT = 2000
 const TUNNEL_UID = 65532
+
+/**
+ * The app's ClusterIP Service: HTTP on `appPort` and Pub/Sub gRPC on 7443.
+ * The HTTPRoute and the quick tunnel name it; in-cluster gRPC clients dial
+ * `<name>:7443`.
+ */
+export function appServiceManifest(config: Pick<AppConfig, 'appPort'>, namespace: string, workload: Pick<Workload, 'serviceName' | 'deploymentName'>) {
+  return {
+    apiVersion: 'v1',
+    kind: 'Service',
+    metadata: { name: workload.serviceName, namespace },
+    spec: {
+      type: 'ClusterIP',
+      selector: { 'app.kubernetes.io/name': workload.deploymentName },
+      ports: [
+        { name: 'http', port: config.appPort, targetPort: config.appPort },
+        { name: 'grpc', port: APP_GRPC_PORT, targetPort: APP_GRPC_PORT },
+      ],
+    },
+  }
+}
+
+/**
+ * The loopback NodePort Service: HTTP on `nodePort` and Pub/Sub gRPC on
+ * `grpcNodePort`. kind maps both to 127.0.0.1 on stage `live`
+ * (infra/cluster.ts `kindPortMappings`).
+ */
+export function nodePortManifest(
+  config: Pick<AppConfig, 'name' | 'appPort' | 'nodePort' | 'grpcNodePort'>,
+  namespace: string,
+  workload: Pick<Workload, 'deploymentName'>,
+) {
+  return {
+    apiVersion: 'v1',
+    kind: 'Service',
+    metadata: { name: `${config.name}-nodeport`, namespace },
+    spec: {
+      type: 'NodePort',
+      selector: { 'app.kubernetes.io/name': workload.deploymentName },
+      ports: [
+        { name: 'http', port: config.appPort, targetPort: config.appPort, nodePort: config.nodePort },
+        { name: 'grpc', port: APP_GRPC_PORT, targetPort: APP_GRPC_PORT, nodePort: config.grpcNodePort },
+      ],
+    },
+  }
+}
 
 /**
  * Loopback NodePort is always there. `publish` adds a tunnel beside it:
@@ -26,40 +72,12 @@ export const provideExposure = (
   Effect.gen(function* () {
     yield* Kubernetes.Manifest('Service', {
       cluster,
-      manifest: {
-        apiVersion: 'v1',
-        kind: 'Service',
-        metadata: { name: workload.serviceName, namespace },
-        spec: {
-          type: 'ClusterIP',
-          selector: { 'app.kubernetes.io/name': workload.deploymentName },
-          ports: [
-            { name: 'http', port: config.appPort, targetPort: config.appPort },
-            { name: 'grpc', port: 7443, targetPort: 7443 },
-          ],
-        },
-      },
+      manifest: appServiceManifest(config, namespace, workload),
     })
 
     yield* Kubernetes.Manifest('NodePort', {
       cluster,
-      manifest: {
-        apiVersion: 'v1',
-        kind: 'Service',
-        metadata: { name: `${config.name}-nodeport`, namespace },
-        spec: {
-          type: 'NodePort',
-          selector: { 'app.kubernetes.io/name': workload.deploymentName },
-          ports: [
-            {
-              name: 'http',
-              port: config.appPort,
-              targetPort: config.appPort,
-              nodePort: config.nodePort,
-            },
-          ],
-        },
-      },
+      manifest: nodePortManifest(config, namespace, workload),
     })
 
     if (config.publish === 'none') return

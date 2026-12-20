@@ -15,6 +15,8 @@ import type { ResolvedSecrets } from './secrets.ts'
 import type { StageProfile } from './stage-profile.ts'
 
 const APP_UID = 1000
+/** Salesforce Pub/Sub API gRPC port inside the pod (`GRPC_PORT`, apps/server/src/config.ts). */
+export const APP_GRPC_PORT = 7443
 /** How long a terminating serving pod keeps accepting connections before SIGTERM. */
 export const PRESTOP_SLEEP_SECONDS = 5
 
@@ -180,7 +182,10 @@ export function servingDeploymentManifest<Image = string, ServiceAccount = strin
               name: config.name,
               image: pod.image,
               imagePullPolicy: 'IfNotPresent',
-              ports: [{ name: 'http', containerPort: config.appPort }],
+              ports: [
+                { name: 'http', containerPort: config.appPort },
+                { name: 'grpc', containerPort: APP_GRPC_PORT },
+              ],
               env: containerEnv(config),
               ...(pod.appSecretName === undefined
                 ? {}
@@ -250,6 +255,7 @@ export function containerEnv(config: Pick<AppConfig, 'appPort' | 'env' | 'databa
   const values = new Map<string, string>([
     ['HOST', '0.0.0.0'],
     ['PORT', String(config.appPort)],
+    ['GRPC_PORT', String(APP_GRPC_PORT)],
     ...Object.entries(config.env),
   ])
   const env: EnvVar[] = [...values].map(([name, value]) => ({ name, value }))

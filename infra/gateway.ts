@@ -124,6 +124,15 @@ export function gatewayProbeTarget(cluster: AppCluster, config: AppConfig): Kube
  * delete a Gateway that is still there.
  */
 export function gatewayApiInstalled(kubectl: Kubectl, target: KubeTarget): boolean {
+  return crdsInstalled(kubectl, target, GATEWAY_API_CRDS, 'the Gateway API CRDs')
+}
+
+/**
+ * true when every CRD in `crds` exists on `target`, false when the context or
+ * a CRD does not exist yet. Any other kubectl failure throws. `what` names the
+ * CRDs in that error.
+ */
+export function crdsInstalled(kubectl: Kubectl, target: KubeTarget, crds: readonly string[], what: string): boolean {
   const base = target.kubeconfig === undefined ? [] : ['--kubeconfig', target.kubeconfig]
 
   const contexts = kubectl([...base, 'config', 'get-contexts', '-o', 'name'])
@@ -135,23 +144,23 @@ export function gatewayApiInstalled(kubectl: Kubectl, target: KubeTarget): boole
   }
   if (!contexts.stdout.split('\n').some((name) => name.trim() === target.context)) return false
 
-  const crds = kubectl([
+  const found = kubectl([
     ...base,
     '--context',
     target.context,
     '--request-timeout=15s',
     'get',
     'crd',
-    ...GATEWAY_API_CRDS,
+    ...crds,
     '-o',
     'name',
   ])
-  if (crds.error !== undefined) {
-    throw new Error(`kubectl could not run: ${crds.error.message}`)
+  if (found.error !== undefined) {
+    throw new Error(`kubectl could not run: ${found.error.message}`)
   }
-  if (crds.status === 0) return true
-  if (/\bNotFound\b/.test(crds.stderr)) return false
-  throw new Error(`Could not check for the Gateway API CRDs on '${target.context}': ${crds.stderr.trim()}`)
+  if (found.status === 0) return true
+  if (/\bNotFound\b/.test(found.stderr)) return false
+  throw new Error(`Could not check for ${what} on '${target.context}': ${found.stderr.trim()}`)
 }
 
 export const runKubectl: Kubectl = (args) => {

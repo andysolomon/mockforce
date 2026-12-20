@@ -14,7 +14,7 @@
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "infra:plan": "pnpm --filter ./infra run plan",
-    "infra:up": "pnpm --filter ./infra run up && ./scripts/install-metrics-server.sh live && ./scripts/install-nginx-gateway.sh live && pnpm --filter ./infra run up && ./scripts/install-nginx-gateway.sh wait && ./scripts/public-url.sh",
+    "infra:up": "pnpm --filter ./infra run up && ./scripts/install-metrics-server.sh live && ./scripts/install-nginx-gateway.sh live && ./scripts/install-cnpg.sh live && pnpm --filter ./infra run up && ./scripts/install-nginx-gateway.sh wait && ./scripts/bootstrap-garage.sh && ./scripts/public-url.sh",
     "infra:down": "pnpm --filter ./infra run down",
     "infra:prod": "pnpm --filter ./infra run prod",
     "infra:prod:down": "pnpm --filter ./infra run prod:down",
@@ -23,6 +23,8 @@
     "argocd:render": "pnpm --filter ./infra run argocd:render",
     "url": "./scripts/public-url.sh",
     "smoke": "./scripts/smoke.sh",
-    "init:app": "node scripts/init-app.mjs"
+    "init:app": "node scripts/init-app.mjs",
+    "mockforce": "node scripts/mockforce.mjs",
+    "garage:bootstrap": "./scripts/bootstrap-garage.sh"
   }
 }

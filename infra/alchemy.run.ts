@@ -9,15 +9,18 @@
  *     ├─ serving ServiceAccount (no token) / Deployment / Service
  *     ├─ HPA (RollingUpdate only) / PodDisruptionBudget (a floor of 2+ pods)
  *     ├─ Gateway / HTTPRoute (once the Gateway API CRDs are installed)
+ *     ├─ NodePort: HTTP and Pub/Sub gRPC (loopback on live)
  *     ├─ optional cloudflared tunnel
- *     └─ optional CloudNativePG Cluster `postgres` (`postgres: true`)
+ *     ├─ CloudNativePG Cluster `postgres` (`postgres: true`, the default)
+ *     └─ Garage S3 StatefulSet + Services (`garage: true`, the default)
  *
  * With `deploy: 'argocd'` (app.config.ts) the serving Deployment, Gateway,
  * HTTPRoute, HPA and PDB come from Argo CD (infra/argocd/<stage>/), nothing is
  * built, and the stack keeps the rest. infra/deploy-mode.ts decides which
  * objects this stack yields.
  *
- *   pnpm infra:up        create or update the per-app cluster, NGF, and the Gateway
+ *   pnpm infra:up        create or update the per-app cluster, metrics-server, NGF,
+ *                        CNPG, the Gateway, and bootstrap Garage's buckets
  *   pnpm infra:plan      show what would change on that cluster
  *   pnpm infra:down      tear that cluster down
  *   pnpm infra:prod      deploy into the shared kind cluster
@@ -40,10 +43,10 @@ import { plannedObjects } from './deploy-mode.ts'
 import { podDisruptionBudget } from './disruption.ts'
 import { loadLocalEnv, stageFromArgv, usesLocalEnv } from './env.ts'
 import { provideExposure } from './exposure.ts'
-import { garageConfigMap, garageService, garageStatefulSet } from './garage.ts'
-import { provideGateway } from './gateway.ts'
+import { garageConfigMap, garageNodePortService, garageService, garageStatefulSet } from './garage.ts'
+import { crdsInstalled, gatewayProbeTarget, provideGateway, runKubectl } from './gateway.ts'
 import { type ImageSource, resolveImageSource } from './image-source.ts'
-import { postgresCluster } from './postgres.ts'
+import { CNPG_CLUSTER_CRD, planPostgres, postgresCluster } from './postgres.ts'
 import { provideSecrets } from './secrets.ts'
 import { isStageName, stageProfile } from './stage-profile.ts'
 import { provideWorkload, servingServiceAccountManifest, type Workload } from './workload.ts'
@@ -76,6 +79,19 @@ export default Alchemy.Stack(
       catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
     }).pipe(Effect.orDie)
     const cluster = yield* provideCluster(appConfig)
+    // Postgres needs the CNPG operator. live skips it (and DB_*) until the
+    // operator exists; prod and eks stop here instead (infra/postgres.ts).
+    const postgres = plan.has('Postgres')
+      ? yield* Effect.try({
+          try: () =>
+            planPostgres(appConfig, stage, () =>
+              crdsInstalled(runKubectl, gatewayProbeTarget(cluster, appConfig), [CNPG_CLUSTER_CRD], 'the CloudNativePG CRD'),
+            ),
+          catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+        }).pipe(Effect.orDie)
+      : planPostgres({ postgres: false, database: false }, stage, () => false)
+    if (postgres.warning !== undefined) yield* Effect.logWarning(postgres.warning)
+    const workloadConfig = { ...appConfig, database: postgres.database }
     const namespace = yield* Kubernetes.Manifest('Namespace', {
       cluster,
       manifest: {
@@ -88,7 +104,7 @@ export default Alchemy.Stack(
     const secrets = yield* provideSecrets(cluster, appConfig.name, appConfig)
     // With deploy 'argocd' the serving Deployment is Argo's; its ServiceAccount stays here.
     const workload: Workload = plan.has('App')
-      ? yield* provideWorkload(cluster, appConfig.name, appConfig, profile, secrets, imageSource)
+      ? yield* provideWorkload(cluster, appConfig.name, workloadConfig, profile, secrets, imageSource)
       : yield* argocdServingAccount(cluster, imageSource)
     yield* provideExposure(cluster, appConfig.name, appConfig, workload, secrets)
     const gateway = plan.has('Gateway')
@@ -114,7 +130,7 @@ export default Alchemy.Stack(
 
     // Opt-in Postgres (infra/postgres.ts). Needs the CNPG operator on this
     // cluster (scripts/install-cnpg.sh). The operator writes Secret postgres-app.
-    if (plan.has('Postgres')) {
+    if (postgres.apply) {
       yield* Kubernetes.Manifest('Postgres', { cluster, manifest: postgresCluster(namespace.name, profile) })
     }
 
@@ -128,6 +144,12 @@ export default Alchemy.Stack(
     if (plan.has('GarageService')) {
       yield* Kubernetes.Manifest('GarageService', { cluster, manifest: garageService(namespace.name) })
     }
+    if (plan.has('GarageNodePort')) {
+      yield* Kubernetes.Manifest('GarageNodePort', {
+        cluster,
+        manifest: garageNodePortService(namespace.name, appConfig.s3NodePort),
+      })
+    }
 
     return {
       // The loopback host ports are extraPortMappings on the per-app live
@@ -135,6 +157,9 @@ export default Alchemy.Stack(
       // address is the ALB's DNS name, which the controller sets later.
       ...(stage === 'live' ? { local: `http://127.0.0.1:${appConfig.hostPort}` } : {}),
       ...(stage === 'live' && gateway.applied ? { gateway: `http://127.0.0.1:${appConfig.gatewayHostPort}` } : {}),
+      ...(stage === 'live' ? { grpc: `127.0.0.1:${appConfig.grpcHostPort}` } : {}),
+      ...(stage === 'live' && plan.has('GarageNodePort') ? { s3: `http://127.0.0.1:${appConfig.s3HostPort}` } : {}),
+      store: postgres.database ? 'postgres' : 'memory',
       publish: appConfig.publish,
       kubeContext: kubeContextName(cluster),
       namespace: appConfig.name,

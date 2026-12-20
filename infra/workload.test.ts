@@ -109,6 +109,7 @@ describe('containerEnv', () => {
   const plain = [
     { name: 'HOST', value: '0.0.0.0' },
     { name: 'PORT', value: '3000' },
+    { name: 'GRPC_PORT', value: '7443' },
     { name: 'APP_NAME', value: 'kind-app' },
     { name: 'APP_VERSION', value: '0.1.0' },
   ]

@@ -152,3 +152,25 @@ export function garageService<Namespace = string>(namespace: Namespace) {
     },
   }
 }
+
+export const GARAGE_NODEPORT_NAME = `${GARAGE_NAME}-nodeport`
+
+/**
+ * The S3 API on `s3NodePort`, which kind maps to 127.0.0.1:<s3HostPort> on
+ * stage `live` (infra/cluster.ts `kindPortMappings`). Host tools (aws CLI,
+ * the S3 -> Bulk demo, a Spring Boot app run outside the cluster) use
+ * http://127.0.0.1:<s3HostPort> with path-style addressing. The admin API
+ * stays cluster-internal.
+ */
+export function garageNodePortService<Namespace = string>(namespace: Namespace, nodePort: number) {
+  return {
+    apiVersion: 'v1' as const,
+    kind: 'Service' as const,
+    metadata: { name: GARAGE_NODEPORT_NAME, namespace, labels: garageLabels() },
+    spec: {
+      type: 'NodePort' as const,
+      selector: garageLabels(),
+      ports: [{ name: 's3', port: GARAGE_S3_PORT, targetPort: GARAGE_S3_PORT, nodePort }],
+    },
+  }
+}

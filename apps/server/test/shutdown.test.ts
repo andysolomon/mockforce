@@ -34,14 +34,21 @@ describe('drainServer', () => {
   })
 
   it('drops a connection that never finishes once the drain elapses', async () => {
+    let arrived!: () => void
+    const inHandler = new Promise<void>((resolve) => {
+      arrived = resolve
+    })
     const server = createNodeServer(() => {
       // The handler never responds. The drain has to give up.
+      arrived()
     })
     const port = await listen(server)
     const socket = net.connect(port, '127.0.0.1')
     socket.on('error', () => undefined)
     await once(socket, 'connect')
     socket.write('GET / HTTP/1.1\r\nHost: local\r\n\r\n')
+    // Drain only once the request is inside the handler; before that the socket counts as idle.
+    await inHandler
     const started = Date.now()
     const result = await drainServer(server, 200)
     assert.equal(result, 'forced')

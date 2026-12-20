@@ -20,7 +20,7 @@ describe("plannedObjects with deploy: 'alchemy' (the default)", () => {
     assert.equal(appConfig.deploy, 'alchemy')
   })
 
-  it('plans the serving Deployment, Gateway, and Garage by default', () => {
+  it('plans the serving Deployment, Gateway, Postgres, and Garage by default', () => {
     assert.deepEqual(
       plan({ deploy: 'alchemy' }),
       sorted([
@@ -32,11 +32,17 @@ describe("plannedObjects with deploy: 'alchemy' (the default)", () => {
         'NodePort',
         'Gateway',
         'HTTPRoute',
+        'Postgres',
         'GarageConfig',
         'Garage',
         'GarageService',
+        'GarageNodePort',
       ]),
     )
+  })
+
+  it('plans no Postgres when postgres and database are off', () => {
+    assert.ok(!plan({ deploy: 'alchemy', postgres: false, database: false }).includes('Postgres'))
   })
 
   it('plans the HPA and PDB when the profile gets them, and the tunnel and Postgres when asked', () => {
@@ -59,6 +65,7 @@ describe("plannedObjects with deploy: 'alchemy' (the default)", () => {
         'GarageConfig',
         'Garage',
         'GarageService',
+        'GarageNodePort',
       ]),
     )
   })
@@ -100,6 +107,7 @@ describe("plannedObjects with deploy: 'argocd'", () => {
         'GarageConfig',
         'Garage',
         'GarageService',
+        'GarageNodePort',
       ]),
     )
   })

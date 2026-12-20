@@ -13,6 +13,7 @@ const STANDARD_PREFIXES: Readonly<Record<string, string>> = {
   Case: '500',
   Task: '00T',
   Event: '00U',
+  RecordType: '012',
   PermissionSet: '0PS',
   PermissionSetGroup: '0PG',
   PermissionSetAssignment: '0Pa',
@@ -26,7 +27,18 @@ const STANDARD_PREFIXES: Readonly<Record<string, string>> = {
   ExternalCredential: '0pt',
   ExternalCredentialPrincipal: '0pu',
   NamedCredential: '0XA',
+  ApexClass: '01p',
+  ApexTrigger: '01q',
+  ApexLog: '07L',
+  Flow: '301',
+  ConnectedApplication: '0H4',
+  CustomObject: '01I',
+  CustomField: '00N',
+  ValidationRule: '03d',
+  ObjectPermissions: '110',
+  FieldPermissions: '01k',
   BulkJob: '750',
+  ManagedEventSubscription: '18x',
 }
 
 /**
