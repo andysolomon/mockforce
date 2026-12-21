@@ -253,9 +253,14 @@ export function createPubSubGrpcServer(store: MockforceStore, eventBus: Mockforc
       let compiled: CompiledAvroSchema | undefined
       let remainingRequested = 0
       let lastSentReplayId = 0
+      // The highest replay id read into the backlog. The store is the only source of events:
+      // a publish on the bus only rings the bell, and the stream reads what comes after this id.
+      let lastQueuedReplayId = 0
       let unsubscribe: (() => void) | undefined
       const backlog: EventMessage[] = []
       let closed = false
+      let reading = false
+      let readAgain = false
 
       const flush = () => {
         if (closed || compiled === undefined || remainingRequested <= 0) return
@@ -270,6 +275,36 @@ export function createPubSubGrpcServer(store: MockforceStore, eventBus: Mockforc
           rpc_id: randomUUID(),
           pending_num_requested: remainingRequested,
         })
+      }
+
+      // Reads the events after lastQueuedReplayId, in replay-id order, one read at a time. A bell
+      // that rings during a read starts one more read after it, so no event is left unread, none
+      // is queued twice, and replies that come back out of order can't reorder or drop events.
+      const pull = async (): Promise<void> => {
+        if (reading) {
+          readAgain = true
+          return
+        }
+        reading = true
+        try {
+          do {
+            readAgain = false
+            const rows = await store.listEvents(orgSlug, { topic, afterReplayId: lastQueuedReplayId })
+            for (const ev of rows) {
+              if (ev.replayId <= lastQueuedReplayId) continue
+              backlog.push(ev)
+              lastQueuedReplayId = ev.replayId
+            }
+            flush()
+          } while (readAgain && !closed)
+        } finally {
+          reading = false
+        }
+      }
+
+      const fail = (err: unknown) => {
+        cleanup()
+        call.destroy(err instanceof Error ? err : new Error(String(err)))
       }
 
       const cleanup = () => {
@@ -293,39 +328,29 @@ export function createPubSubGrpcServer(store: MockforceStore, eventBus: Mockforc
             }
             compiled = await schemaForTopic(orgSlug, topic)
 
-            // Subscribe to live events BEFORE reading history so no events are missed in between.
-            unsubscribe = eventBus.subscribe(orgSlug, topic, (ev) => {
-              if (ev.replayId <= lastSentReplayId) return
-              if (backlog.some((b) => b.replayId === ev.replayId)) return
-              backlog.push(ev)
-              flush()
-            })
-
             const preset = req.replay_preset ?? 0
             if (preset === 1 || preset === 'EARLIEST') {
-              const history = await store.listEvents(orgSlug, { topic })
-              for (const ev of history) {
-                if (!backlog.some((b) => b.replayId === ev.replayId)) backlog.push(ev)
-              }
+              lastQueuedReplayId = 0
             } else if (preset === 2 || preset === 'CUSTOM') {
-              const after = decodeReplayId(req.replay_id)
-              lastSentReplayId = after
-              const history = await store.listEvents(orgSlug, { topic, afterReplayId: after })
-              for (const ev of history) {
-                if (!backlog.some((b) => b.replayId === ev.replayId)) backlog.push(ev)
-              }
+              lastQueuedReplayId = decodeReplayId(req.replay_id)
+              lastSentReplayId = lastQueuedReplayId
             } else {
-              // LATEST: record high-water mark so only future events stream.
-              const history = await store.listEvents(orgSlug, { topic })
-              lastSentReplayId = history[history.length - 1]?.replayId ?? 0
+              // LATEST: start after the newest event in the store now.
+              const existing = await store.listEvents(orgSlug, { topic })
+              lastQueuedReplayId = existing[existing.length - 1]?.replayId ?? 0
+              lastSentReplayId = lastQueuedReplayId
             }
+
+            // The bell goes on before the first read, so an event stored after that read rings it.
+            unsubscribe = eventBus.subscribe(orgSlug, topic, () => {
+              pull().catch(fail)
+            })
+            await pull()
+            return
           }
 
           flush()
-        })().catch((err: unknown) => {
-          cleanup()
-          call.destroy(err instanceof Error ? err : new Error(String(err)))
-        })
+        })().catch(fail)
       })
 
       call.on('end', () => {

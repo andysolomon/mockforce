@@ -1,0 +1,17 @@
+{
+  "commit": "b449ee1",
+  "uncommitted": true,
+  "covered": {
+    "apps/server/src/http.ts": "006b293d6f7de959d22f3a0a1757eb88e640d4730d98b71f0b1af7234b3a06ad",
+    "apps/server/src/mockforce/avro.ts": "2433d38a7064a470070e68fee2d0e68b61b008723a95a2f079a717a6e2326c13",
+    "apps/server/src/mockforce/bulk.ts": "5aa6eb2c3a54ab139a9625c2db8dfe65ffd137b4b69ab40e942d9ae5d81d5aa5",
+    "apps/server/src/mockforce/defaults.ts": "39b6ea7b46aa6e183f4e3c033739e647b0c848a087fd0d1470a93c9000fecd82",
+    "apps/server/src/mockforce/event-bus.ts": "98b324930429c1f83f7d0d9e67945460ec65e53937c5ebdb2e9fff7da8181913",
+    "apps/server/src/mockforce/ids.ts": "31d600f0fe97bc3a49e5fffb9b89b149d7a294217326802ce73625bc265523fb",
+    "apps/server/src/mockforce/memory-store.ts": "89b60981cc846a25f2851edf98ce441728efda4606c0932f8748fd5dce380cc7",
+    "apps/server/src/mockforce/pubsub-grpc.ts": "4377250a98c07c3df81eda6520b3373221bcf21d7dcd5b2823307cd1c8e3a5e4",
+    "apps/server/src/mockforce/router.ts": "6040d4683f8ead65290763d4288eab0a2cbcbe7641e24abdc6f680a562ad5f86",
+    "apps/server/src/mockforce/types.ts": "310f25bd47682961cd3ec8dd497eeb5e915902e58cb7afa941c2b956adc46127"
+  },
+  "claim": "af2f3292b885320d0ae37c2c5f06c7ff0fdb84caf98177a3252cffbe6178fabc"
+}
