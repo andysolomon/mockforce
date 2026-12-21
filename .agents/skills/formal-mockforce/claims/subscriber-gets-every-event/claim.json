@@ -1,0 +1,194 @@
+{
+  "kind": "tla",
+  "promise": "A Pub/Sub subscriber receives every change event on its topic after its replay point, once each and in replay-id order, whatever order records are created, FetchRequests arrive and the org is reset.",
+  "harm": "A CDC consumer tested against Mockforce silently loses events, gets one twice, or sees replay ids go backwards, so its tests pass or fail for reasons that never happen against Salesforce.",
+  "spec": "Delivery.tla",
+  "constants": [
+    "MaxEvents = 3",
+    "MaxResets = 1",
+    "Batch = 1",
+    "MaxAsks = 2",
+    "After = 1",
+    "Presets = {\"LATEST\", \"EARLIEST\", \"CUSTOM\"}"
+  ],
+  "invariants": [
+    "NoDuplicates",
+    "InOrder",
+    "NoneMissed"
+  ],
+  "reaches": [
+    "preset = \"EARLIEST\" /\\ Len(history) = 2 /\\ CaughtUp /\\ Len(Delivered) = 2",
+    "preset = \"CUSTOM\" /\\ CaughtUp /\\ Len(Delivered) >= 2",
+    "preset = \"LATEST\" /\\ 1 \\notin late /\\ Cardinality(late) = 2 /\\ CaughtUp /\\ Len(Delivered) = 2",
+    "resets = 1 /\\ Cardinality(late) >= 2 /\\ Len(Delivered) >= 2"
+  ],
+  "bounds": "One stream on Account change events of the hub org, three records created, one reset, num_requested of 1 on the first FetchRequest and on each of two more; every preset, CUSTOM from replay id 1; MemoryStore.",
+  "assumptions": [
+    "MemoryStore answers every call without I/O, so a request's awaits finish before Node handles the next socket event: creating a record appends its event, rings the stream's bell and lets the stream read the new rows in one step, and the first FetchRequest finds where to start, turns the bell on and reads the history in one step. PostgresStore breaks this; see notCovered.",
+    "The handler's awaits before it knows where to start (resolveOrgSlug, schemaForTopic) change nothing the promise depends on.",
+    "A client resumes with CUSTOM only from a replay id it was given, so an event with that id is in the store. The handler itself accepts any id.",
+    "Every event is on the stream's topic. Topic matching in the event bus is not modelled."
+  ],
+  "notCovered": [
+    "PostgresStore. Each of its calls is a network round trip, so a write's append and publish, and the stream's listener and history read, are separate steps that other requests can come between, and appends can return out of order. The claim subscriber-gets-every-event-on-postgres checks that, on a real Postgres.",
+    "A second stream, other topics and other orgs.",
+    "Several server replicas: the event bus lives in one process.",
+    "Stream cancel, errors, and the topic_name check on the first FetchRequest.",
+    "Platform events published through REST or gRPC Publish: they take the same appendEvent and publish, but the bridge creates only Account records.",
+    "The Avro payload of each event."
+  ],
+  "map": [
+    {
+      "model": "Write",
+      "code": "apps/server/src/mockforce/router.ts",
+      "anchor": "sendJson(response, 201, { id: inserted.id, success: true, errors: [] })"
+    },
+    {
+      "model": "Write",
+      "code": "apps/server/src/mockforce/bulk.ts",
+      "anchor": "export async function emitCdcEvent("
+    },
+    {
+      "model": "Write",
+      "code": "apps/server/src/mockforce/memory-store.ts",
+      "anchor": "replayId: state.nextReplayId++,"
+    },
+    {
+      "model": "Write",
+      "code": "apps/server/src/mockforce/event-bus.ts",
+      "anchor": "publish(event: EventMessage): void {"
+    },
+    {
+      "model": "Write",
+      "code": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "anchor": "const rows = await store.listEvents(orgSlug, { topic, afterReplayId: lastQueuedReplayId })"
+    },
+    {
+      "model": "Reset",
+      "code": "apps/server/src/mockforce/router.ts",
+      "anchor": "const org = await store.resetOrg(slug)"
+    },
+    {
+      "model": "Reset",
+      "code": "apps/server/src/mockforce/memory-store.ts",
+      "anchor": "if (existing !== undefined) fresh.nextReplayId = existing.nextReplayId"
+    },
+    {
+      "model": "Listen",
+      "code": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "anchor": "unsubscribe = eventBus.subscribe(orgSlug, topic, () => {"
+    },
+    {
+      "model": "Listen",
+      "code": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "anchor": "lastQueuedReplayId = decodeReplayId(req.replay_id)"
+    },
+    {
+      "model": "Listen",
+      "code": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "anchor": "lastQueuedReplayId = existing[existing.length - 1]?.replayId ?? 0"
+    },
+    {
+      "model": "Ask",
+      "code": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "anchor": "const requested = Math.max(0, req.num_requested ?? 0)"
+    }
+  ],
+  "covers": [
+    "apps/server/src/mockforce/types.ts",
+    "apps/server/src/mockforce/avro.ts",
+    "apps/server/src/http.ts",
+    "apps/server/src/mockforce/defaults.ts",
+    "apps/server/src/mockforce/ids.ts"
+  ],
+  "ignores": {
+    "apps/server/src/status.ts": "the status page, which the bridge never requests",
+    "apps/server/src/config.ts": "the bridge passes its own config",
+    "apps/server/src/mockforce/csv.ts": "loaded by the router for Bulk API CSV; no step of the claim parses or writes CSV",
+    "apps/server/src/mockforce/metadata.ts": "loaded by the router for force-app metadata deploys, which no step makes",
+    "apps/server/src/mockforce/setup-router.ts": "Tooling, Connect and Metadata API routes, which no step requests",
+    "apps/server/src/mockforce/soql.ts": "loaded by the router for SOQL queries, which no step makes"
+  },
+  "timeout": 600,
+  "breaks": [
+    {
+      "name": "a sent event stays in the backlog",
+      "in": "spec",
+      "find": "bl |-> SubSeq(bl, n + 1, Len(bl))",
+      "replace": "bl |-> bl",
+      "fails": "NoDuplicates"
+    },
+    {
+      "name": "new rows jump ahead of the backlog",
+      "in": "spec",
+      "find": "Flush(backlog \\o fresh, remaining, lastSent, r)",
+      "replace": "Flush(fresh \\o backlog, remaining, lastSent, r)",
+      "fails": "InOrder"
+    },
+    {
+      "name": "a reset starts replay ids at 1 again",
+      "in": "spec",
+      "find": "/\\ log' = <<>>\n  /\\ nextId' = nextId\n",
+      "replace": "/\\ log' = <<>>\n  /\\ nextId' = 1\n",
+      "fails": "NoneMissed"
+    },
+    {
+      "name": "flush copies the batch instead of taking it off the backlog",
+      "in": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "find": "const batch = backlog.splice(0, remainingRequested)",
+      "replace": "const batch = backlog.slice(0, remainingRequested)",
+      "fails": "bridge"
+    },
+    {
+      "name": "LATEST starts after the oldest event instead of the newest",
+      "in": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "find": "lastQueuedReplayId = existing[existing.length - 1]?.replayId ?? 0",
+      "replace": "lastQueuedReplayId = existing[0]?.replayId ?? 0",
+      "fails": "bridge"
+    },
+    {
+      "name": "events come back newest first",
+      "in": "apps/server/src/mockforce/memory-store.ts",
+      "find": "      out = out.slice(0, options.limit)\n    }\n    return out",
+      "replace": "      out = out.slice(0, options.limit)\n    }\n    return [...out].reverse()",
+      "fails": "bridge"
+    },
+    {
+      "name": "every event gets the same replay id",
+      "in": "apps/server/src/mockforce/memory-store.ts",
+      "find": "replayId: state.nextReplayId++,",
+      "replace": "replayId: state.nextReplayId,",
+      "fails": "bridge"
+    },
+    {
+      "name": "publish reaches the org channel but not the topic",
+      "in": "apps/server/src/mockforce/event-bus.ts",
+      "find": "this.emitter.emit(this.channelKey(event.orgSlug, event.topic), event)",
+      "replace": "void 0",
+      "fails": "bridge"
+    },
+    {
+      "name": "a change event is stored but never published",
+      "in": "apps/server/src/mockforce/bulk.ts",
+      "find": "  eventBus?.publish(stored)",
+      "replace": "  void eventBus",
+      "fails": "bridge"
+    },
+    {
+      "name": "reset clears the webhooks but not the org",
+      "in": "apps/server/src/mockforce/router.ts",
+      "find": "const org = await store.resetOrg(slug)",
+      "replace": "const org = await store.getOrg(slug)",
+      "fails": "bridge"
+    },
+    {
+      "name": "reset starts replay ids at 1 again",
+      "in": "apps/server/src/mockforce/memory-store.ts",
+      "find": "    if (existing !== undefined) fresh.nextReplayId = existing.nextReplayId\n",
+      "replace": "",
+      "fails": "bridge"
+    }
+  ],
+  "findings": [],
+  "bridge": "bridge.mjs"
+}

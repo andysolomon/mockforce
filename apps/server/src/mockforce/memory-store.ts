@@ -84,7 +84,11 @@ export class MemoryStore implements MockforceStore {
         apiVersion: DEFAULT_API_VERSION,
         createdAt: new Date().toISOString(),
       }
-    this.orgs.set(key, this.freshOrgState(org))
+    const fresh = this.freshOrgState(org)
+    // Replay ids never go back, as on Salesforce and PostgresStore's sequence: an open
+    // Subscribe stream only reads ids above the last one it queued.
+    if (existing !== undefined) fresh.nextReplayId = existing.nextReplayId
+    this.orgs.set(key, fresh)
     for (const [tokenKey, token] of this.tokens) {
       if (token.orgSlug === key) this.tokens.delete(tokenKey)
     }

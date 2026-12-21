@@ -1,0 +1,233 @@
+{
+  "kind": "tla",
+  "promise": "With Postgres behind it, a Pub/Sub subscriber receives every change event on its topic after its replay point, once each and in replay-id order, whatever order records are created, Postgres answers, FetchRequests arrive and the org is reset.",
+  "harm": "A CDC consumer tested against a Mockforce that runs on Postgres, as the deployed one does, silently loses events, gets one twice, or sees replay ids go backwards, so its tests pass or fail for reasons that never happen against Salesforce.",
+  "spec": "PostgresDelivery.tla",
+  "constants": [
+    "MaxEvents = 2",
+    "MaxResets = 1",
+    "Batch = 1",
+    "MaxAsks = 1",
+    "After = 1",
+    "Presets = {\"LATEST\", \"EARLIEST\", \"CUSTOM\"}"
+  ],
+  "invariants": [
+    "NoDuplicates",
+    "InOrder",
+    "NoneMissed"
+  ],
+  "reaches": [
+    "read = \"ran\" /\\ again",
+    "\\E e \\in unpublished : \\E i \\in DOMAIN Delivered : Delivered[i] = e",
+    "preset = \"EARLIEST\" /\\ CaughtUp /\\ Len(Delivered) = 2",
+    "preset = \"LATEST\" /\\ Cardinality(owed) = 2 /\\ CaughtUp /\\ Len(Delivered) = 2",
+    "preset = \"CUSTOM\" /\\ made = 2 /\\ CaughtUp /\\ Len(Delivered) = 1",
+    "resets = 1 /\\ log = <<2>> /\\ rid[2] = 2"
+  ],
+  "bounds": "One stream on Account change events of the hub org, two records created, one reset, num_requested of 1 on the first FetchRequest and on one more; every preset, CUSTOM from replay id 1; PostgresStore on Postgres 17.",
+  "assumptions": [
+    "Each INSERT takes its replay id and becomes visible to other connections in one step. In Postgres a row takes its id from the sequence before it commits, so two INSERTs on two connections can commit in the other order; see notCovered.",
+    "The handler's awaits before it knows where to start (resolveOrgSlug, schemaForTopic) change nothing the promise depends on, so they are folded into Listen.",
+    "LATEST's replay point is the moment its first read runs in Postgres. An event whose INSERT ran before that is not owed, even if the client sent its FetchRequest first: the server cannot tell it from one created just before the subscription, and sending it later would break the order.",
+    "An event whose row a reset deletes before the stream reads it is no longer owed: the reset wiped the org.",
+    "Resetting the org is one step: the route awaits resetOrg's DELETEs one after another, and only the DELETE on mockforce_events matters here.",
+    "A client resumes with CUSTOM only from a replay id it was given, so a row with that id is in the table. The handler itself accepts any id.",
+    "Every event is on the stream's topic. Topic matching in the event bus is not modelled."
+  ],
+  "notCovered": [
+    "Two INSERTs that commit in the other order than they took their replay ids. A read could then see id 2 before id 1 is visible, and the stream, which reads only after the last id it queued, would never read 1. Holding a read back until every lower id has committed would close that.",
+    "The REST route that creates the record: the bridge calls emitCdcEvent itself. The memory claim drives that route.",
+    "A second stream, other topics and other orgs.",
+    "Several server replicas: the event bus lives in one process, so a subscriber on one replica never sees events written through another.",
+    "Stream cancel, errors, and the topic_name check on the first FetchRequest.",
+    "Platform events published through REST or gRPC Publish.",
+    "The Avro payload of each event."
+  ],
+  "map": [
+    {
+      "model": "Insert",
+      "code": "apps/server/src/mockforce/bulk.ts",
+      "anchor": "export async function emitCdcEvent("
+    },
+    {
+      "model": "Insert",
+      "code": "apps/server/src/mockforce/postgres-store.ts",
+      "anchor": "RETURNING replay_id"
+    },
+    {
+      "model": "Publish",
+      "code": "apps/server/src/mockforce/bulk.ts",
+      "anchor": "eventBus?.publish(stored)"
+    },
+    {
+      "model": "Publish",
+      "code": "apps/server/src/mockforce/event-bus.ts",
+      "anchor": "publish(event: EventMessage): void {"
+    },
+    {
+      "model": "Publish",
+      "code": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "anchor": "readAgain = true"
+    },
+    {
+      "model": "Reset",
+      "code": "apps/server/src/mockforce/router.ts",
+      "anchor": "const org = await store.resetOrg(slug)"
+    },
+    {
+      "model": "Reset",
+      "code": "apps/server/src/mockforce/postgres-store.ts",
+      "anchor": "await this.pool.query('DELETE FROM mockforce_events WHERE org_slug = $1', [key])"
+    },
+    {
+      "model": "Listen",
+      "code": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "anchor": "lastQueuedReplayId = decodeReplayId(req.replay_id)"
+    },
+    {
+      "model": "Listen",
+      "code": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "anchor": "const existing = await store.listEvents(orgSlug, { topic })"
+    },
+    {
+      "model": "Read",
+      "code": "apps/server/src/mockforce/postgres-store.ts",
+      "anchor": "ORDER BY replay_id ASC${limitClause}"
+    },
+    {
+      "model": "ReadReply",
+      "code": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "anchor": "const rows = await store.listEvents(orgSlug, { topic, afterReplayId: lastQueuedReplayId })"
+    },
+    {
+      "model": "ReadReply",
+      "code": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "anchor": "lastQueuedReplayId = existing[existing.length - 1]?.replayId ?? 0"
+    },
+    {
+      "model": "ReadReply",
+      "code": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "anchor": "} while (readAgain && !closed)"
+    },
+    {
+      "model": "Ask",
+      "code": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "anchor": "const requested = Math.max(0, req.num_requested ?? 0)"
+    }
+  ],
+  "covers": [
+    "apps/server/src/mockforce/types.ts",
+    "apps/server/src/mockforce/avro.ts",
+    "apps/server/src/http.ts",
+    "apps/server/src/mockforce/defaults.ts",
+    "apps/server/src/mockforce/ids.ts"
+  ],
+  "timeout": 900,
+  "breaks": [
+    {
+      "name": "a read forgets what it queued, so the next read queues it again",
+      "in": "spec",
+      "find": "lastQueued' = IF fresh = <<>> THEN lastQueued ELSE rid[fresh[Len(fresh)]]",
+      "replace": "lastQueued' = lastQueued",
+      "fails": "NoDuplicates"
+    },
+    {
+      "name": "a read returns two rows newest first",
+      "in": "spec",
+      "find": "ELSE SelectSeq(log, LAMBDA e : rid[e] > lastQueued)",
+      "replace": "ELSE LET s == SelectSeq(log, LAMBDA e : rid[e] > lastQueued) IN IF Len(s) = 2 THEN <<s[2], s[1]>> ELSE s",
+      "fails": "InOrder"
+    },
+    {
+      "name": "a bell that rings during a read is ignored",
+      "in": "spec",
+      "find": "ELSE again' = TRUE /\\ read' = read",
+      "replace": "ELSE again' = again /\\ read' = read",
+      "fails": "NoneMissed"
+    },
+    {
+      "name": "flush copies the batch instead of taking it off the backlog",
+      "in": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "find": "const batch = backlog.splice(0, remainingRequested)",
+      "replace": "const batch = backlog.slice(0, remainingRequested)",
+      "fails": "bridge"
+    },
+    {
+      "name": "a bell that rings during a read is ignored",
+      "in": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "find": "readAgain = true",
+      "replace": "readAgain = false",
+      "fails": "bridge"
+    },
+    {
+      "name": "the read starts after the last event sent, not the last one queued",
+      "in": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "find": "afterReplayId: lastQueuedReplayId })",
+      "replace": "afterReplayId: lastSentReplayId })",
+      "fails": "bridge"
+    },
+    {
+      "name": "LATEST starts after the oldest event instead of the newest",
+      "in": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "find": "lastQueuedReplayId = existing[existing.length - 1]?.replayId ?? 0",
+      "replace": "lastQueuedReplayId = existing[0]?.replayId ?? 0",
+      "fails": "bridge"
+    },
+    {
+      "name": "CUSTOM replay includes the row at the replay point",
+      "in": "apps/server/src/mockforce/postgres-store.ts",
+      "find": "clauses.push(`replay_id > $${params.length}`)",
+      "replace": "clauses.push(`replay_id >= $${params.length}`)",
+      "fails": "bridge"
+    },
+    {
+      "name": "the history comes back newest first",
+      "in": "apps/server/src/mockforce/postgres-store.ts",
+      "find": "ORDER BY replay_id ASC${limitClause}",
+      "replace": "ORDER BY replay_id DESC${limitClause}",
+      "fails": "bridge"
+    },
+    {
+      "name": "reset starts replay ids again at 1, as MemoryStore does",
+      "in": "apps/server/src/mockforce/postgres-store.ts",
+      "find": "await this.pool.query('DELETE FROM mockforce_events WHERE org_slug = $1', [key])",
+      "replace": "await this.pool.query('DELETE FROM mockforce_events WHERE org_slug = $1', [key])\n    await this.pool.query(\"SELECT setval(pg_get_serial_sequence('mockforce_events', 'replay_id'), 1, false)\")",
+      "fails": "bridge"
+    },
+    {
+      "name": "publish reaches the org channel but not the topic",
+      "in": "apps/server/src/mockforce/event-bus.ts",
+      "find": "this.emitter.emit(this.channelKey(event.orgSlug, event.topic), event)",
+      "replace": "void 0",
+      "fails": "bridge"
+    },
+    {
+      "name": "a change event is stored but never published",
+      "in": "apps/server/src/mockforce/bulk.ts",
+      "find": "  eventBus?.publish(stored)",
+      "replace": "  void eventBus",
+      "fails": "bridge"
+    },
+    {
+      "name": "reset clears the webhooks but not the org",
+      "in": "apps/server/src/mockforce/router.ts",
+      "find": "const org = await store.resetOrg(slug)",
+      "replace": "const org = await store.getOrg(slug)",
+      "fails": "bridge"
+    }
+  ],
+  "findings": [],
+  "needs": [
+    "Postgres: DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD of a server where that user may create databases. The bridge makes its own database and drops it."
+  ],
+  "bridge": "bridge.mjs",
+  "ignores": {
+    "apps/server/src/mockforce/memory-store.ts": "loaded through the router, but the bridge gives every route and the handler a PostgresStore",
+    "apps/server/src/status.ts": "the status page, which the bridge never requests",
+    "apps/server/src/config.ts": "the bridge passes its own config",
+    "apps/server/src/mockforce/csv.ts": "loaded by the router for Bulk API CSV; no step parses or writes CSV",
+    "apps/server/src/mockforce/metadata.ts": "loaded by the router for force-app metadata deploys, which no step makes",
+    "apps/server/src/mockforce/setup-router.ts": "Tooling, Connect and Metadata API routes, which no step requests",
+    "apps/server/src/mockforce/soql.ts": "loaded by the router for SOQL queries, which no step makes"
+  }
+}

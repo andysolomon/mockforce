@@ -426,5 +426,19 @@ describe('Mockforce Bulk API 2.0 Ingest, Query, CDC Events & Fault Injection', (
       await fetch(`${base}/admin/orgs/hub/events`)
     ).json()) as { events: unknown[] }
     assert.equal(afterReset.events.length, 0)
+
+    // 13. Replay ids keep increasing across a reset, so open subscribers don't skip new events
+    const lastBeforeReset = events[events.length - 1]!.replayId
+    const afterResetCreate = await fetch(`${base}/orgs/hub/services/data/v68.0/sobjects/Account`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ Name: 'After reset' }),
+    })
+    assert.equal(afterResetCreate.status, 201)
+    const { events: newEvents } = (await (
+      await fetch(`${base}/admin/orgs/hub/events?topic=${encodeURIComponent('/data/AccountChangeEvent')}`)
+    ).json()) as { events: Array<{ replayId: number }> }
+    assert.equal(newEvents.length, 1)
+    assert.ok(newEvents[0]!.replayId > lastBeforeReset)
   })
 })
