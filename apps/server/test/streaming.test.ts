@@ -18,6 +18,7 @@ import {
   fieldNamesToBitmap,
 } from '../src/mockforce/avro.ts'
 import { MockforceEventBus } from '../src/mockforce/event-bus.ts'
+import { generateSalesforceId } from '../src/mockforce/ids.ts'
 import { MemoryStore } from '../src/mockforce/memory-store.ts'
 import {
   createPubSubGrpcServer,
@@ -25,7 +26,7 @@ import {
   type PubSubGrpcOptions,
   type PubSubGrpcServer,
 } from '../src/mockforce/pubsub-grpc.ts'
-import type { SObjectSchema } from '../src/mockforce/types.ts'
+import type { EventMessage, SObjectSchema } from '../src/mockforce/types.ts'
 
 const PROTO_PATH = resolve(dirname(fileURLToPath(import.meta.url)), '../proto/pubsub_api.proto')
 
@@ -95,6 +96,26 @@ function hubMeta(httpBase: string, token?: string): grpc.Metadata {
   meta.set('instanceurl', `${httpBase}/orgs/hub`)
   if (token !== undefined) meta.set('accesstoken', token)
   return meta
+}
+
+/** Stores Account change events without publishing them. */
+async function appendAccountEvents(store: MemoryStore, count: number): Promise<EventMessage[]> {
+  const out: EventMessage[] = []
+  for (let i = 0; i < count; i++) {
+    out.push(
+      await store.appendEvent({
+        orgSlug: 'hub',
+        topic: '/data/AccountChangeEvent',
+        eventType: 'cdc',
+        changeType: 'CREATE',
+        entityName: 'Account',
+        recordIds: [generateSalesforceId('001')],
+        payload: { Name: `Account ${i}` },
+        createdAt: new Date().toISOString(),
+      }),
+    )
+  }
+  return out
 }
 
 /** Collects stream messages and lets a test wait for a condition on them. */
@@ -272,6 +293,36 @@ describe('Pub/Sub API gRPC: ManagedSubscribe, wildcard CDC, keepalive, auth, sch
     assert.equal(typeof contactDecoded.ChangeEventHeader.commitNumber, 'number')
     assert.ok(contactDecoded.ChangeEventHeader.transactionKey.length > 0)
     stream.end()
+  })
+
+  it('delivers both events in order when the earlier one is published last', async () => {
+    const { store, eventBus, httpBase, grpcAddr } = await startStack()
+    const stream = createPubSubClient(grpcAddr).Subscribe(hubMeta(httpBase))
+    const got = collect(stream)
+    const ids = () => got.items.flatMap((m) => m.events).map((e) => decodeReplayId(e.replay_id))
+    const [history] = await appendAccountEvents(store, 1)
+    stream.write({ topic_name: '/data/AccountChangeEvent', replay_preset: 'EARLIEST', num_requested: 10 })
+    await got.until(() => ids().length === 1)
+
+    // Two requests whose INSERT replies come back from Postgres in the other order.
+    const [first, second] = await appendAccountEvents(store, 2)
+    eventBus.publish(second!)
+    eventBus.publish(first!)
+
+    await got.until(() => ids().length === 3)
+    assert.deepEqual(ids(), [history!.replayId, first!.replayId, second!.replayId])
+  })
+
+  it('EARLIEST delivers a history longer than one stream holds in memory', async () => {
+    const { store, httpBase, grpcAddr } = await startStack()
+    const stored = await appendAccountEvents(store, 10_050)
+    const stream = createPubSubClient(grpcAddr).Subscribe(hubMeta(httpBase))
+    const got = collect(stream)
+    stream.write({ topic_name: '/data/AccountChangeEvent', replay_preset: 'EARLIEST', num_requested: 20_000 })
+
+    const ids = () => got.items.flatMap((m) => m.events).map((e) => decodeReplayId(e.replay_id))
+    await got.until(() => ids().at(-1) === stored.at(-1)!.replayId, 20_000)
+    assert.deepEqual(ids(), stored.map((e) => e.replayId))
   })
 
   it('sends empty keepalive FetchResponses when idle', async () => {

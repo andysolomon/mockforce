@@ -124,7 +124,8 @@ export class MemoryStore implements MockforceStore {
       createdAt: org.createdAt,
     }
     const fresh = this.freshOrgState(cleanOrg)
-    // Replay ids never restart: subscribers and the event bus dedupe on them.
+    // Replay ids never go back, as on Salesforce and PostgresStore's sequence: an open
+    // Subscribe stream only reads ids above the last one it queued.
     if (existing !== undefined) fresh.nextReplayId = existing.nextReplayId
     this.orgs.set(key, fresh)
     for (const [tokenKey, token] of this.tokens) {

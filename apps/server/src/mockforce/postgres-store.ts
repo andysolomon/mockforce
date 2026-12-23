@@ -1113,7 +1113,8 @@ export class PostgresStore implements MockforceStore {
    * Replaces the org's state with the snapshot in one transaction. Records
    * keep their ids (ids only need to be unique within an org). Events keep
    * their order but get fresh replay ids from the global sequence, so they
-   * sort after anything this org has already issued; they are not broadcast.
+   * sort after anything this org has already issued. They are not published: an
+   * open Subscribe stream reads them along with the next event that is.
    */
   async importSnapshot(orgSlug: string, snapshot: Partial<OrgSnapshot>): Promise<OrgRecord> {
     const key = orgSlug.toLowerCase()

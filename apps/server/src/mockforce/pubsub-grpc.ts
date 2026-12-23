@@ -28,6 +28,9 @@ export const DEFAULT_KEEPALIVE_MS = 270_000
 /** `error-code` trailer Salesforce sends with UNAUTHENTICATED Pub/Sub API failures. */
 export const PUBSUB_AUTH_ERROR_CODE = 'sfdc.platform.eventbus.grpc.service.auth.error'
 
+/** Most events one stream holds in memory; the rest stay in the store until there is room. */
+const MAX_BACKLOG = 10_000
+
 export interface PubSubGrpcOptions {
   /** Serve over TLS (`grpc.ServerCredentials.createSsl`) instead of plaintext. */
   readonly tls?:
@@ -263,7 +266,12 @@ export function createPubSubGrpcServer(
   /**
    * One server-side subscription stream: replays history, follows live events,
    * honours `num_requested` flow control and sends keepalives. All work runs on
-   * a single promise chain so requests, live events and flushes never interleave.
+   * a single promise chain so requests, reads and flushes never interleave.
+   *
+   * The store is the only source of events. A publish on the bus only rings the
+   * stream's bell, and the stream reads what comes after the last event it queued.
+   * So replies from Postgres that come back in any order, and publishes from other
+   * replicas, can't drop, repeat or reorder events.
    */
   class EventStream {
     private readonly call: grpc.ServerDuplexStream<unknown, unknown>
@@ -274,9 +282,13 @@ export function createPubSubGrpcServer(
     private bitmap = false
     private remaining = 0
     private lastSentReplayId = 0
-    private highestQueued = 0
+    /** The highest replay id read into the backlog. */
+    private lastQueuedReplayId = 0
     private readonly backlog: EventMessage[] = []
-    private startingBuffer: EventMessage[] | undefined
+    /** A bell rang and its read has not started yet. */
+    private readQueued = false
+    /** The last read stopped at MAX_BACKLOG, so the store may hold more. */
+    private moreInStore = false
     private unsubscribe: (() => void) | undefined
     private keepalive: NodeJS.Timeout | undefined
     private chain: Promise<void> = Promise.resolve()
@@ -318,34 +330,20 @@ export function createPubSubGrpcServer(
       this.topic = topic
       this.bitmap = org.settings?.cdcBitmapChangedFields === true
       this.mainSchema = await schemaForTopic(org.slug, topic)
+      if (this.closed) return
 
-      // Follow live events BEFORE reading history; buffer them until history is queued.
-      this.startingBuffer = []
-      this.unsubscribe = eventBus.subscribe(org.slug, topic, (ev) => {
-        if (this.closed) return
-        if (this.startingBuffer !== undefined) {
-          this.startingBuffer.push(ev)
-          return
-        }
-        if (this.accept(ev)) this.run(() => this.flush())
-      })
+      // The bell goes on before the first read, so an event stored after that read rings it.
+      this.unsubscribe = eventBus.subscribe(org.slug, topic, () => this.ring())
 
-      try {
-        if (position.kind === 'LATEST') {
-          const history = await store.listEvents(org.slug, { topic })
-          this.highestQueued = history[history.length - 1]?.replayId ?? 0
-          this.lastSentReplayId = this.highestQueued
-        } else {
-          const after = position.kind === 'AFTER' ? position.replayId : 0
-          this.highestQueued = after
-          this.lastSentReplayId = after
-          const history = await store.listEvents(org.slug, { topic, afterReplayId: after })
-          for (const ev of history) this.accept(ev)
-        }
-        const buffered = this.startingBuffer.sort((a, b) => a.replayId - b.replayId)
-        for (const ev of buffered) this.accept(ev)
-      } finally {
-        this.startingBuffer = undefined
+      if (position.kind === 'LATEST') {
+        // Start after the newest event in the store now.
+        const existing = await store.listEvents(org.slug, { topic })
+        this.lastQueuedReplayId = existing[existing.length - 1]?.replayId ?? 0
+        this.lastSentReplayId = this.lastQueuedReplayId
+      } else {
+        this.lastQueuedReplayId = position.kind === 'AFTER' ? position.replayId : 0
+        this.lastSentReplayId = this.lastQueuedReplayId
+        await this.read()
       }
       this.armKeepalive()
     }
@@ -393,21 +391,49 @@ export function createPubSubGrpcServer(
       this.call.emit('error', toServiceError(err))
     }
 
-    private accept(ev: EventMessage): boolean {
-      if (ev.replayId <= this.highestQueued) return false
-      this.highestQueued = ev.replayId
-      this.backlog.push(ev)
-      if (this.backlog.length > 10_000) this.backlog.shift()
-      return true
+    /**
+     * An event was stored: read it once the work already on the chain is done. The read
+     * covers every bell that rings before it starts, so one waiting read is enough.
+     */
+    private ring(): void {
+      if (this.readQueued) return
+      this.readQueued = true
+      this.run(async () => {
+        this.readQueued = false
+        await this.read()
+        await this.flush()
+      })
+    }
+
+    /** Queues the events after lastQueuedReplayId, in replay-id order, as far as the backlog has room. */
+    private async read(): Promise<void> {
+      const limit = MAX_BACKLOG - this.backlog.length
+      if (limit <= 0) {
+        this.moreInStore = true
+        return
+      }
+      const rows = await store.listEvents(this.org!.slug, {
+        topic: this.topic,
+        afterReplayId: this.lastQueuedReplayId,
+        limit,
+      })
+      if (this.closed) return
+      this.moreInStore = rows.length >= limit
+      for (const ev of rows) {
+        this.backlog.push(ev)
+        this.lastQueuedReplayId = ev.replayId
+      }
     }
 
     private async flush(): Promise<void> {
-      while (!this.closed && this.remaining > 0 && this.backlog.length > 0) {
+      while (!this.closed && this.remaining > 0) {
+        if (this.backlog.length === 0 && this.moreInStore) await this.read()
+        if (this.backlog.length === 0) return
         const batch = this.backlog.splice(0, Math.min(this.remaining, 100))
         this.remaining -= batch.length
         const events: unknown[] = []
         for (const ev of batch) events.push(await this.toConsumerEvent(ev))
-        this.lastSentReplayId = Math.max(this.lastSentReplayId, batch[batch.length - 1]!.replayId)
+        this.lastSentReplayId = batch[batch.length - 1]!.replayId
         this.send({ events })
       }
     }
