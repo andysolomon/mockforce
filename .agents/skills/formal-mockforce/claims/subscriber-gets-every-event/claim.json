@@ -24,28 +24,32 @@
   ],
   "bounds": "One stream on Account change events of the hub org, three records created, one reset, num_requested of 1 on the first FetchRequest and on each of two more; every preset, CUSTOM from replay id 1; MemoryStore.",
   "assumptions": [
-    "MemoryStore answers every call without I/O, so a request's awaits finish before Node handles the next socket event: creating a record appends its event, rings the stream's bell and lets the stream read the new rows in one step, and the first FetchRequest finds where to start, turns the bell on and reads the history in one step. PostgresStore breaks this; see notCovered.",
-    "The handler's awaits before it knows where to start (resolveOrgSlug, schemaForTopic) change nothing the promise depends on.",
+    "MemoryStore answers every call without I/O, so a request's awaits finish before Node handles the next socket event: creating a record appends its event, rings the stream's bell and lets the stream read the new rows in one step, and the first FetchRequest turns the bell on, finds where to start and reads the history in one step. PostgresStore breaks this; see notCovered.",
+    "The handler's awaits before it knows where to start (authenticate, schemaForTopic) change nothing the promise depends on.",
     "A client resumes with CUSTOM only from a replay id it was given, so an event with that id is in the store. The handler itself accepts any id.",
     "Every event is on the stream's topic. Topic matching in the event bus is not modelled."
   ],
   "notCovered": [
     "PostgresStore. Each of its calls is a network round trip, so a write's append and publish, and the stream's listener and history read, are separate steps that other requests can come between, and appends can return out of order. The claim subscriber-gets-every-event-on-postgres checks that, on a real Postgres.",
     "A second stream, other topics and other orgs.",
-    "Several server replicas: the event bus lives in one process.",
-    "Stream cancel, errors, and the topic_name check on the first FetchRequest.",
+    "Several server replicas: each would have its own MemoryStore.",
+    "ManagedSubscribe, which runs the same EventStream from a committed replay id, and streams on /data/ChangeEvents.",
+    "The limits of 10,000 events held per stream and 100 per FetchResponse: no walk comes near them. The server test \"EARLIEST delivers a history longer than one stream holds in memory\" runs past both.",
+    "A snapshot import: it stores events with new replay ids and publishes none, so an open stream reads them along with the next published event.",
+    "Stream cancel, errors, keepalives, auth, and the topic_name check on the first FetchRequest.",
+    "CometD. It reads the store when the bus rings, as the stream does, but in its own code (cometd.ts), which no step runs. The server tests in streaming.test.ts cover it.",
     "Platform events published through REST or gRPC Publish: they take the same appendEvent and publish, but the bridge creates only Account records.",
     "The Avro payload of each event."
   ],
   "map": [
     {
       "model": "Write",
-      "code": "apps/server/src/mockforce/router.ts",
-      "anchor": "sendJson(response, 201, { id: inserted.id, success: true, errors: [] })"
+      "code": "apps/server/src/mockforce/rest-router.ts",
+      "anchor": "sendJson(response, 201, { id: created.record.id, success: true, errors: [] })"
     },
     {
       "model": "Write",
-      "code": "apps/server/src/mockforce/bulk.ts",
+      "code": "apps/server/src/mockforce/cdc.ts",
       "anchor": "export async function emitCdcEvent("
     },
     {
@@ -56,16 +60,21 @@
     {
       "model": "Write",
       "code": "apps/server/src/mockforce/event-bus.ts",
-      "anchor": "publish(event: EventMessage): void {"
+      "anchor": "publish(event: EventMessage, options?: { readonly skipWebhooks?: boolean }): void {"
     },
     {
       "model": "Write",
       "code": "apps/server/src/mockforce/pubsub-grpc.ts",
-      "anchor": "const rows = await store.listEvents(orgSlug, { topic, afterReplayId: lastQueuedReplayId })"
+      "anchor": "private ring(): void {"
+    },
+    {
+      "model": "Write",
+      "code": "apps/server/src/mockforce/pubsub-grpc.ts",
+      "anchor": "const rows = await store.listEvents(this.org!.slug, {"
     },
     {
       "model": "Reset",
-      "code": "apps/server/src/mockforce/router.ts",
+      "code": "apps/server/src/mockforce/admin-router.ts",
       "anchor": "const org = await store.resetOrg(slug)"
     },
     {
@@ -76,22 +85,22 @@
     {
       "model": "Listen",
       "code": "apps/server/src/mockforce/pubsub-grpc.ts",
-      "anchor": "unsubscribe = eventBus.subscribe(orgSlug, topic, () => {"
+      "anchor": "this.unsubscribe = eventBus.subscribe(org.slug, topic, () => this.ring())"
     },
     {
       "model": "Listen",
       "code": "apps/server/src/mockforce/pubsub-grpc.ts",
-      "anchor": "lastQueuedReplayId = decodeReplayId(req.replay_id)"
+      "anchor": "this.lastQueuedReplayId = position.kind === 'AFTER' ? position.replayId : 0"
     },
     {
       "model": "Listen",
       "code": "apps/server/src/mockforce/pubsub-grpc.ts",
-      "anchor": "lastQueuedReplayId = existing[existing.length - 1]?.replayId ?? 0"
+      "anchor": "this.lastQueuedReplayId = existing[existing.length - 1]?.replayId ?? 0"
     },
     {
       "model": "Ask",
       "code": "apps/server/src/mockforce/pubsub-grpc.ts",
-      "anchor": "const requested = Math.max(0, req.num_requested ?? 0)"
+      "anchor": "this.remaining += Math.max(0, Math.trunc(n))"
     }
   ],
   "covers": [
@@ -99,7 +108,11 @@
     "apps/server/src/mockforce/avro.ts",
     "apps/server/src/http.ts",
     "apps/server/src/mockforce/defaults.ts",
-    "apps/server/src/mockforce/ids.ts"
+    "apps/server/src/mockforce/ids.ts",
+    "apps/server/src/mockforce/router.ts",
+    "apps/server/src/mockforce/record-ops.ts",
+    "apps/server/src/mockforce/context.ts",
+    "apps/server/src/mockforce/http-util.ts"
   ],
   "ignores": {
     "apps/server/src/status.ts": "the status page, which the bridge never requests",
@@ -107,7 +120,20 @@
     "apps/server/src/mockforce/csv.ts": "loaded by the router for Bulk API CSV; no step of the claim parses or writes CSV",
     "apps/server/src/mockforce/metadata.ts": "loaded by the router for force-app metadata deploys, which no step makes",
     "apps/server/src/mockforce/setup-router.ts": "Tooling, Connect and Metadata API routes, which no step requests",
-    "apps/server/src/mockforce/soql.ts": "loaded by the router for SOQL queries, which no step makes"
+    "apps/server/src/mockforce/soql.ts": "loaded by the router for SOQL queries, which no step makes",
+    "apps/server/src/inspector.ts": "the Inspector page, which the bridge never requests",
+    "apps/server/src/metrics.ts": "counts requests and published events for /metrics; the bus runs its observer apart from the streams",
+    "apps/server/src/mockforce/bulk.ts": "the Bulk API, which no step calls",
+    "apps/server/src/mockforce/bulk-router.ts": "the Bulk API routes, which no step requests",
+    "apps/server/src/mockforce/callout.ts": "loaded by the setup routes for callouts, which no step makes",
+    "apps/server/src/mockforce/cometd.ts": "the CometD endpoint, which no step requests",
+    "apps/server/src/mockforce/metadata-apex.ts": "loaded for metadata deploys, which no step makes",
+    "apps/server/src/mockforce/metadata-deploy.ts": "loaded for metadata deploys, which no step makes",
+    "apps/server/src/mockforce/metadata-soap.ts": "the SOAP Metadata API, which no step requests",
+    "apps/server/src/mockforce/metadata-xml.ts": "loaded for metadata deploys, which no step makes",
+    "apps/server/src/mockforce/zip.ts": "loaded for metadata deploys, which no step makes",
+    "apps/server/src/mockforce/composite.ts": "the Composite API, which no step calls",
+    "apps/server/src/mockforce/oauth.ts": "the router asks it who is calling; the bridge sends no token, and the org does not require one"
   },
   "timeout": 600,
   "breaks": [
@@ -135,22 +161,22 @@
     {
       "name": "flush copies the batch instead of taking it off the backlog",
       "in": "apps/server/src/mockforce/pubsub-grpc.ts",
-      "find": "const batch = backlog.splice(0, remainingRequested)",
-      "replace": "const batch = backlog.slice(0, remainingRequested)",
+      "find": "const batch = this.backlog.splice(0, Math.min(this.remaining, 100))",
+      "replace": "const batch = this.backlog.slice(0, Math.min(this.remaining, 100))",
       "fails": "bridge"
     },
     {
       "name": "LATEST starts after the oldest event instead of the newest",
       "in": "apps/server/src/mockforce/pubsub-grpc.ts",
-      "find": "lastQueuedReplayId = existing[existing.length - 1]?.replayId ?? 0",
-      "replace": "lastQueuedReplayId = existing[0]?.replayId ?? 0",
+      "find": "this.lastQueuedReplayId = existing[existing.length - 1]?.replayId ?? 0",
+      "replace": "this.lastQueuedReplayId = existing[0]?.replayId ?? 0",
       "fails": "bridge"
     },
     {
       "name": "events come back newest first",
       "in": "apps/server/src/mockforce/memory-store.ts",
-      "find": "      out = out.slice(0, options.limit)\n    }\n    return out",
-      "replace": "      out = out.slice(0, options.limit)\n    }\n    return [...out].reverse()",
+      "find": "      out = options.limit > 0 ? out.slice(0, Math.floor(options.limit)) : []\n    }\n    return out",
+      "replace": "      out = options.limit > 0 ? out.slice(0, Math.floor(options.limit)) : []\n    }\n    return [...out].reverse()",
       "fails": "bridge"
     },
     {
@@ -169,14 +195,14 @@
     },
     {
       "name": "a change event is stored but never published",
-      "in": "apps/server/src/mockforce/bulk.ts",
+      "in": "apps/server/src/mockforce/cdc.ts",
       "find": "  eventBus?.publish(stored)",
       "replace": "  void eventBus",
       "fails": "bridge"
     },
     {
       "name": "reset clears the webhooks but not the org",
-      "in": "apps/server/src/mockforce/router.ts",
+      "in": "apps/server/src/mockforce/admin-router.ts",
       "find": "const org = await store.resetOrg(slug)",
       "replace": "const org = await store.getOrg(slug)",
       "fails": "bridge"

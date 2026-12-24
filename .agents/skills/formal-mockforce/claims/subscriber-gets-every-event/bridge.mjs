@@ -35,7 +35,7 @@ const settle = async () => { for (let i = 0; i < 4; i++) await new Promise((r) =
 
 // One gRPC service and one HTTP server for every walk. They hold proxies that send each call to the
 // current walk's own store and bus, so each walk starts from a fresh MemoryStore.
-let w;
+let w = { store: new MemoryStore(), bus: new MockforceEventBus() }; // createServer looks at the bus; boot() replaces both
 const forward = (pick) => new Proxy({}, { get: (_, k) => { const target = pick(); const v = target[k]; return typeof v === 'function' ? v.bind(target) : v; } });
 const subscribe = createPubSubGrpcServer(forward(() => w.store), forward(() => w.bus)).server.handlers.get('/eventbus.v1.PubSub/Subscribe').func;
 const http = createServer({ appName: 'bridge', version: '0', host: '127.0.0.1', port: 0, drainMs: 0 }, { ready: true }, forward(() => w.store), forward(() => w.bus));
@@ -50,7 +50,7 @@ async function boot() {
   const call = Object.assign(new EventEmitter(), { metadata, end: () => {} });
   const writes = [];
   call.write = (msg) => writes.push(msg);
-  call.destroy = (err) => writes.push({ destroyed: String(err) });
+  call.on('error', (err) => writes.push({ failed: String(err) }));
   w = { store, bus: new MockforceEventBus(), call, writes, ids: new Map() }; // ids: record id -> model event
   subscribe(call);
 }
@@ -60,7 +60,7 @@ async function observe() {
   const name = (recordId) => w.ids.get(recordId) ?? `unknown ${recordId}`;
   return {
     log: (await w.store.listEvents('hub', { topic: TOPIC })).map((e) => [name(e.recordIds[0]), e.replayId]),
-    writes: w.writes.map((m) => (m.destroyed ? m : {
+    writes: w.writes.map((m) => (m.failed ? m : {
       events: m.events.map((x) => [name(x.event.id), decodeReplayId(x.replay_id)]),
       latest: decodeReplayId(m.latest_replay_id),
       pending: m.pending_num_requested,

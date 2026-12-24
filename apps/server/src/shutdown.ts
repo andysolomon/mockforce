@@ -47,6 +47,12 @@ export function createShutdown(options: {
   readonly drainMs: number
   readonly log?: (message: string) => void
   readonly exit?: (code: number) => void
+  /**
+   * Runs once HTTP has drained and before exit: close the store, stop the
+   * Postgres LISTEN bridge, and so on. A failure is logged; exit still
+   * happens.
+   */
+  readonly beforeExit?: () => Promise<void>
 }): ShutdownController {
   const log = options.log ?? (() => undefined)
   const exit = options.exit ?? ((code: number) => process.exit(code))
@@ -58,10 +64,18 @@ export function createShutdown(options: {
       stopping = true
       options.health.ready = false
       log(`${signal}, draining`)
-      void drainServer(options.server, options.drainMs).then((result) => {
-        log(result)
-        exit(0)
-      })
+      void drainServer(options.server, options.drainMs)
+        .then(async (result) => {
+          log(result)
+          if (options.beforeExit !== undefined) {
+            try {
+              await options.beforeExit()
+            } catch (error) {
+              log(`cleanup failed: ${error instanceof Error ? error.message : String(error)}`)
+            }
+          }
+        })
+        .finally(() => exit(0))
     },
   }
 }

@@ -12,7 +12,7 @@ const pod: ServingPod = {
   appSecretName: undefined,
 }
 
-/** The manifest provideWorkload applied before stage profiles existed, for appConfig. */
+/** The manifest provideWorkload applies for appConfig (Mockforce defaults: gRPC port, durable store). */
 const templateDeployment = {
   apiVersion: 'apps/v1',
   kind: 'Deployment',
@@ -39,12 +39,22 @@ const templateDeployment = {
             name: 'mockforce',
             image: 'localhost:5040/mockforce-image:abc123',
             imagePullPolicy: 'IfNotPresent',
-            ports: [{ name: 'http', containerPort: 3000 }],
+            ports: [
+              { name: 'http', containerPort: 3000 },
+              { name: 'grpc', containerPort: 7443 },
+            ],
             env: [
               { name: 'HOST', value: '0.0.0.0' },
               { name: 'PORT', value: '3000' },
+              { name: 'GRPC_PORT', value: '7443' },
               { name: 'APP_NAME', value: 'mockforce' },
               { name: 'APP_VERSION', value: '0.1.0' },
+              // database: true (the default): the CNPG endpoint, login by Secret reference.
+              { name: 'DB_HOST', value: 'postgres-rw' },
+              { name: 'DB_PORT', value: '5432' },
+              { name: 'DB_NAME', value: 'appdb' },
+              { name: 'DB_USER', valueFrom: { secretKeyRef: { name: 'postgres-app', key: 'username' } } },
+              { name: 'DB_PASSWORD', valueFrom: { secretKeyRef: { name: 'postgres-app', key: 'password' } } },
             ],
             resources: { requests: { cpu: '50m', memory: '64Mi' }, limits: { memory: '256Mi' } },
             securityContext: {

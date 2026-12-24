@@ -1,6 +1,6 @@
 ---
 name: formal-mockforce
-description: Checks Mockforce's formal claims against the real code. With TLA+, that a Pub/Sub Subscribe stream gets every change event after its replay point, once each and in order, whatever order records are created, Postgres answers, FetchRequests arrive and the org is reset; on MemoryStore and on PostgresStore. Use after a change to the Subscribe handler, the event bus, emitCdcEvent, the stores' events or the reset route, when a claim is stale, or before promising that subscribers can't lose or repeat events.
+description: Checks Mockforce's formal claims against the real code. With TLA+, that a Pub/Sub Subscribe stream gets every change event after its replay point, once each and in order, whatever order records are created, Postgres answers, FetchRequests arrive and the org is reset; on MemoryStore and on PostgresStore. Use after a change to the Subscribe handler and its EventStream, the event bus, emitCdcEvent, the stores' events or the reset route, when a claim is stale, or before promising that subscribers can't lose or repeat events.
 ---
 
 # Formal claims of Mockforce
@@ -17,15 +17,18 @@ docker run -d --name mockforce-formal-pg -e POSTGRES_PASSWORD=formal -p 127.0.0.
   postgres:17-alpine -c fsync=off -c synchronous_commit=off
 export DB_HOST=127.0.0.1 DB_PORT=55432 DB_NAME=postgres DB_USER=postgres DB_PASSWORD=formal
 
-node $F verify           # every claim, about five minutes
+node $F verify           # every claim, about six minutes
 ```
 
 | Claim | Promise | Checked with |
 |---|---|---|
 | `subscriber-gets-every-event` | A Pub/Sub subscriber receives every change event on its topic after its replay point, once each and in replay-id order, whatever order records are created, FetchRequests arrive and the org is reset. | TLA+: every order of three record creations, one reset and three FetchRequests, for each replay preset, compared step by step with the real REST create, reset route and Subscribe handler on MemoryStore |
-| `subscriber-gets-every-event-on-postgres` | The same promise with Postgres behind it, whatever order Postgres answers in. | TLA+: every order of two record creations, one reset and two FetchRequests, for each replay preset, with each store call split into its query and its reply, compared step by step with the real emitCdcEvent, reset route, Subscribe handler and PostgresStore on a real Postgres |
+| `subscriber-gets-every-event-on-postgres` | The same promise with Postgres behind it, whatever order INSERTs commit and Postgres answers in. | TLA+: every order of two record creations, one reset and two FetchRequests, for each replay preset, with each INSERT split into taking its replay id, its commit and its reply, and each read into its query and its reply, compared step by step with the real emitCdcEvent, reset route, Subscribe handler and PostgresStore on a real Postgres |
 
-The stream reads events from the store: a publish on the event bus only rings its bell, and the stream reads the rows after the last replay id it queued, one read at a time. That is what makes the promise hold on Postgres, where replies come back in any order.
+Two things make the promise hold on Postgres:
+
+- The stream reads events from the store. A publish on the event bus only rings its bell, and the stream reads the rows after the last replay id it queued, one read at a time. So replies can come back in any order.
+- `appendEvent` takes the org's advisory lock before its replay id and holds it until it commits. So no row with a lower id appears after the stream has read a higher one.
 
 Both claims pass. A reset empties the org's events but keeps its next replay id, on MemoryStore as on Postgres, so replay ids never go back and an open stream still reads the events created after a reset. Both claims list a break in the code that restarts replay ids at 1 on reset, and the memory claim also makes that mistake in its spec, where `NoneMissed` fails.
 
@@ -52,4 +55,6 @@ A break's `find` text must be in the code once. When the code around it changes,
 
 ## Limits
 
-Both bridges run the server in one Node process and drive the Subscribe handler through a stream object they hold, not a gRPC socket. One stream, one topic, one org. The MemoryStore bridge creates Account records over REST; the Postgres bridge calls emitCdcEvent itself, holds each `appendEvent` and `listEvents` call to choose when its query runs and when its reply returns, and runs Postgres one query at a time, so it never shows two INSERTs committing in the other order than they took their replay ids.
+Both bridges run the server in one Node process and drive the Subscribe handler through a stream object they hold, not a gRPC socket. One stream, one topic, one org. The MemoryStore bridge creates Account records over REST. The Postgres bridge calls emitCdcEvent itself. It holds each `appendEvent` and `listEvents` call to choose when its query runs and when its reply returns, and a trigger in its own database holds each INSERT open until the walk commits it.
+
+Neither claim covers CometD. `cometd.ts` works the same way, reading the store when the bus rings, but it is separate code that no bridge runs. The CometD tests in `apps/server/test/streaming.test.ts` check it, on MemoryStore.

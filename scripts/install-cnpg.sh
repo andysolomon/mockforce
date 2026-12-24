@@ -6,9 +6,12 @@
 #   scripts/install-cnpg.sh prod   the shared kind cluster, kind-${PROD_KIND_CLUSTER:-prod}
 #   scripts/install-cnpg.sh        same as live
 #
-# Opt-in: `pnpm infra:up` and `pnpm infra:prod` never run this. Install it
-# before setting `postgres: true` in infra/app.config.ts; the stack's
-# `Cluster` needs the operator's CRD. Every kubectl call names --context; the
+# `pnpm infra:up` runs `scripts/install-cnpg.sh live` between its two deploys
+# (Mockforce defaults to `postgres: true` in infra/app.config.ts; the stack's
+# `Cluster` needs the operator's CRD). `pnpm infra:prod` never runs it: install
+# it on the shared cluster by hand first. Idempotent: when the operator is
+# already running at the pinned version, nothing is downloaded or applied
+# (set CNPG_FORCE=1 to re-apply). Every kubectl call names --context; the
 # current kubectl context is never used. On prod the context must be exactly
 # kind-<PROD_KIND_CLUSTER>, the same rule as infra/prod-cluster.ts, and
 # anything else (kind-readaloud, kind-miniplan, ...) exits before anything is
@@ -91,6 +94,15 @@ kc() {
   kubectl --context "$context" "$@"
 }
 
+installed_image=$(kc -n "$CNPG_NAMESPACE" get "deployment/${CNPG_DEPLOYMENT}" \
+  -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
+if [ "${CNPG_FORCE:-}" != 1 ] && [[ $installed_image == *":${CNPG_VERSION}"* ]] &&
+  kc get "crd/${CNPG_CLUSTER_CRD}" >/dev/null 2>&1; then
+  echo "CloudNativePG ${CNPG_VERSION} is already installed on ${context}; waiting for it to be available."
+  kc -n "$CNPG_NAMESPACE" rollout status "deployment/${CNPG_DEPLOYMENT}" --timeout=300s
+  exit 0
+fi
+
 workdir=$(mktemp -d)
 trap 'rm -rf "$workdir"' EXIT
 manifest="$workdir/cnpg-${CNPG_VERSION}.yaml"
@@ -106,6 +118,6 @@ kc -n "$CNPG_NAMESPACE" rollout status "deployment/${CNPG_DEPLOYMENT}" --timeout
 
 cat <<EOF_NEXT
 CloudNativePG ${CNPG_VERSION} is running on ${context}.
-Next (README "Postgres"): set postgres: true in infra/app.config.ts, deploy, then
+Next (README "Postgres"): deploy (pnpm infra:up does it on live), then
   kubectl --context ${context} -n <namespace> get cluster postgres
 EOF_NEXT

@@ -38,15 +38,35 @@ spec:
           ports:
             - name: "http"
               containerPort: 3000
+            - name: "grpc"
+              containerPort: 7443
           env:
             - name: "HOST"
               value: "0.0.0.0"
             - name: "PORT"
               value: "3000"
+            - name: "GRPC_PORT"
+              value: "7443"
             - name: "APP_NAME"
               value: "mockforce"
             - name: "APP_VERSION"
               value: "0.1.0"
+            - name: "DB_HOST"
+              value: "postgres-rw"
+            - name: "DB_PORT"
+              value: "5432"
+            - name: "DB_NAME"
+              value: "appdb"
+            - name: "DB_USER"
+              valueFrom:
+                secretKeyRef:
+                  name: "postgres-app"
+                  key: "username"
+            - name: "DB_PASSWORD"
+              valueFrom:
+                secretKeyRef:
+                  name: "postgres-app"
+                  key: "password"
           resources:
             requests:
               cpu: "50m"

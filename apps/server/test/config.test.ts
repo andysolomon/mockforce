@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { ConfigError, defaultAppName, defaultAppVersion, loadConfig } from '../src/config.ts'
+import {
+  ConfigError,
+  defaultAppName,
+  defaultAppVersion,
+  effectiveGrpcPort,
+  grpcServerSettings,
+  loadConfig,
+} from '../src/config.ts'
 
 describe('loadConfig', () => {
   it('fills defaults when the environment is empty', () => {
@@ -83,6 +90,70 @@ describe('loadConfig', () => {
     const full = { DB_HOST: 'h', DB_NAME: 'n', DB_USER: 'u', DB_PASSWORD: 'hunter2' }
     for (const DB_PORT of ['nope', '0', '65536']) {
       assert.throws(() => loadConfig({ ...full, DB_PORT }), ConfigError)
+    }
+  })
+
+  it('leaves every Mockforce option unset by default', () => {
+    const config = loadConfig({})
+    for (const key of ['grpcPort', 'requireAuth', 'bulkDelayMs', 'grpcTlsCertPath', 'grpcTlsKeyPath', 'grpcKeepaliveMs', 'structuredLogs']) {
+      assert.equal(key in config, false, key)
+    }
+    assert.equal(effectiveGrpcPort(config), 7443)
+    assert.deepEqual(grpcServerSettings(config), {})
+  })
+
+  it('reads the Mockforce options', () => {
+    const config = loadConfig({
+      GRPC_PORT: '0',
+      MOCKFORCE_REQUIRE_AUTH: 'TRUE',
+      MOCKFORCE_BULK_DELAY_MS: '250',
+      GRPC_TLS_CERT: '/tls/tls.crt',
+      GRPC_TLS_KEY: '/tls/tls.key',
+      GRPC_KEEPALIVE_MS: '30000',
+      MOCKFORCE_STRUCTURED_LOGS: '1',
+    })
+    assert.equal(config.grpcPort, 0)
+    assert.equal(effectiveGrpcPort(config), 0)
+    assert.equal(config.requireAuth, true)
+    assert.equal(config.bulkDelayMs, 250)
+    assert.equal(config.grpcTlsCertPath, '/tls/tls.crt')
+    assert.equal(config.grpcTlsKeyPath, '/tls/tls.key')
+    assert.equal(config.grpcKeepaliveMs, 30000)
+    assert.equal(config.structuredLogs, true)
+    assert.deepEqual(grpcServerSettings(config), {
+      tls: { certPath: '/tls/tls.crt', keyPath: '/tls/tls.key' },
+      keepaliveMs: 30000,
+      requireAuth: true,
+    })
+  })
+
+  it('accepts the usual spellings of true and false', () => {
+    for (const value of ['true', 'True', '1', 'yes', 'on']) {
+      assert.equal(loadConfig({ MOCKFORCE_REQUIRE_AUTH: value }).requireAuth, true, value)
+    }
+    for (const value of ['false', 'FALSE', '0', 'no', 'off']) {
+      assert.equal(loadConfig({ MOCKFORCE_STRUCTURED_LOGS: value }).structuredLogs, false, value)
+    }
+  })
+
+  it('rejects invalid Mockforce options by key name', () => {
+    const cases: [Record<string, string>, RegExp][] = [
+      [{ MOCKFORCE_REQUIRE_AUTH: 'maybe' }, /^MOCKFORCE_REQUIRE_AUTH must be true or false, got maybe$/],
+      [{ MOCKFORCE_STRUCTURED_LOGS: 'json' }, /^MOCKFORCE_STRUCTURED_LOGS must be true or false, got json$/],
+      [{ MOCKFORCE_BULK_DELAY_MS: '-5' }, /^MOCKFORCE_BULK_DELAY_MS must be a non-negative integer, got -5$/],
+      [{ MOCKFORCE_BULK_DELAY_MS: '1.5' }, /^MOCKFORCE_BULK_DELAY_MS must be a non-negative integer/],
+      [{ GRPC_KEEPALIVE_MS: 'soon' }, /^GRPC_KEEPALIVE_MS must be a non-negative integer, got soon$/],
+      [{ GRPC_PORT: 'grpc' }, /^GRPC_PORT must be an integer, got grpc$/],
+      [{ GRPC_PORT: '70000' }, /^GRPC_PORT must be between 0 and 65535, got 70000$/],
+      [{ GRPC_TLS_CERT: '/tls/tls.crt' }, /^GRPC_TLS_CERT and GRPC_TLS_KEY must be set together$/],
+      [{ GRPC_TLS_KEY: '/tls/tls.key' }, /^GRPC_TLS_CERT and GRPC_TLS_KEY must be set together$/],
+    ]
+    for (const [env, message] of cases) {
+      assert.throws(
+        () => loadConfig(env),
+        (error: unknown) => error instanceof ConfigError && message.test(error.message),
+        JSON.stringify(env),
+      )
     }
   })
 })

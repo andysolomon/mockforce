@@ -23,6 +23,17 @@ export interface Config {
   readonly drainMs: number
   /** Present only when the Deployment sets DB_* (`database: true` in infra/app.config.ts). */
   readonly database?: DatabaseSettings
+  /** Enforce Bearer token authentication on Salesforce API routes (`MOCKFORCE_REQUIRE_AUTH=true`). */
+  readonly requireAuth?: boolean
+  /** Optional simulated async processing delay for Bulk API 2.0 jobs (`MOCKFORCE_BULK_DELAY_MS`). */
+  readonly bulkDelayMs?: number
+  /** Optional TLS cert/key paths for Pub/Sub gRPC (`GRPC_TLS_CERT`, `GRPC_TLS_KEY`). */
+  readonly grpcTlsCertPath?: string
+  readonly grpcTlsKeyPath?: string
+  /** Optional Pub/Sub gRPC keepalive interval in ms (`GRPC_KEEPALIVE_MS`). */
+  readonly grpcKeepaliveMs?: number
+  /** Emit structured JSON access logs (`MOCKFORCE_STRUCTURED_LOGS=true`). */
+  readonly structuredLogs?: boolean
 }
 
 /**
@@ -52,6 +63,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const database = readDatabase(present)
   const grpcPortRaw = present.get('GRPC_PORT')
   const grpcPort = grpcPortRaw === undefined ? undefined : readGrpcPort(grpcPortRaw)
+  const requireAuthRaw = present.get('MOCKFORCE_REQUIRE_AUTH')
+  const requireAuth = requireAuthRaw === undefined ? undefined : readBoolean('MOCKFORCE_REQUIRE_AUTH', requireAuthRaw)
+  const bulkDelayRaw = present.get('MOCKFORCE_BULK_DELAY_MS')
+  const bulkDelayMs = bulkDelayRaw === undefined ? undefined : readNonNegativeInt('MOCKFORCE_BULK_DELAY_MS', bulkDelayRaw)
+  const grpcKeepaliveRaw = present.get('GRPC_KEEPALIVE_MS')
+  const grpcKeepaliveMs =
+    grpcKeepaliveRaw === undefined ? undefined : readNonNegativeInt('GRPC_KEEPALIVE_MS', grpcKeepaliveRaw)
+  const grpcTlsCertPath = present.get('GRPC_TLS_CERT')?.trim()
+  const grpcTlsKeyPath = present.get('GRPC_TLS_KEY')?.trim()
+  if ((grpcTlsCertPath === undefined) !== (grpcTlsKeyPath === undefined)) {
+    throw new ConfigError('GRPC_TLS_CERT and GRPC_TLS_KEY must be set together')
+  }
+  const structuredLogsRaw = present.get('MOCKFORCE_STRUCTURED_LOGS')
+  const structuredLogs =
+    structuredLogsRaw === undefined ? undefined : readBoolean('MOCKFORCE_STRUCTURED_LOGS', structuredLogsRaw)
+
   return {
     appName: readName(present.get('APP_NAME') ?? defaultAppName),
     version: readVersion(present.get('APP_VERSION') ?? defaultAppVersion),
@@ -60,6 +87,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     ...(grpcPort === undefined ? {} : { grpcPort }),
     drainMs: readDrain(present.get('SHUTDOWN_DRAIN_MS') ?? String(DEFAULT_DRAIN_MS)),
     ...(database === undefined ? {} : { database }),
+    ...(requireAuth === undefined ? {} : { requireAuth }),
+    ...(bulkDelayMs === undefined ? {} : { bulkDelayMs }),
+    ...(grpcTlsCertPath === undefined ? {} : { grpcTlsCertPath }),
+    ...(grpcTlsKeyPath === undefined ? {} : { grpcTlsKeyPath }),
+    ...(grpcKeepaliveMs === undefined ? {} : { grpcKeepaliveMs }),
+    ...(structuredLogs === undefined ? {} : { structuredLogs }),
   }
 }
 
@@ -126,4 +159,38 @@ function readDrain(value: string): number {
     throw new ConfigError(`SHUTDOWN_DRAIN_MS must be at most 120000, got ${drainMs}`)
   }
   return drainMs
+}
+
+function readNonNegativeInt(key: string, value: string): number {
+  if (!/^[0-9]+$/.test(value)) {
+    throw new ConfigError(`${key} must be a non-negative integer, got ${value}`)
+  }
+  return Number(value)
+}
+
+const TRUE_VALUES = new Set(['true', '1', 'yes', 'on'])
+const FALSE_VALUES = new Set(['false', '0', 'no', 'off'])
+
+function readBoolean(key: string, value: string): boolean {
+  const normalized = value.trim().toLowerCase()
+  if (TRUE_VALUES.has(normalized)) return true
+  if (FALSE_VALUES.has(normalized)) return false
+  throw new ConfigError(`${key} must be true or false, got ${value}`)
+}
+
+/** What `index.ts` hands the Pub/Sub gRPC server, derived from the GRPC_* and auth settings. */
+export interface GrpcServerSettings {
+  readonly tls?: { readonly certPath: string; readonly keyPath: string }
+  readonly keepaliveMs?: number
+  readonly requireAuth?: boolean
+}
+
+export function grpcServerSettings(config: Config): GrpcServerSettings {
+  return {
+    ...(config.grpcTlsCertPath === undefined || config.grpcTlsKeyPath === undefined
+      ? {}
+      : { tls: { certPath: config.grpcTlsCertPath, keyPath: config.grpcTlsKeyPath } }),
+    ...(config.grpcKeepaliveMs === undefined ? {} : { keepaliveMs: config.grpcKeepaliveMs }),
+    ...(config.requireAuth === undefined ? {} : { requireAuth: config.requireAuth }),
+  }
 }

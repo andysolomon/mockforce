@@ -1,61 +1,61 @@
 import { randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { inflateRawSync } from 'node:zlib'
+import {
+  CRED_SECRET_TABLE,
+  EXT_CRED_TABLE,
+  NAMED_CRED_TABLE,
+  type StoredCredentialSecret,
+  type StoredExternalCredential,
+  type StoredNamedCredential,
+} from './callout.ts'
+import { readBodyBuffer, readJsonObject, sendJson, sendSfError, sendText } from './http-util.ts'
 import { generateSalesforceId } from './ids.ts'
-import { evaluateSoql, parseSoql, SoqlError } from './soql.ts'
-import type { MockforceStore, OrgRecord } from './types.ts'
+import { apexClassName, apexLengthWithoutComments, checkApexSyntax, runAnonymousApex, triggerSObject } from './metadata-apex.ts'
+import {
+  applyComponent,
+  componentExists,
+  componentsFromCrud,
+  deleteComponent,
+  deployView,
+  type EngineContext,
+  loadDeploy,
+  parseDeployOptions,
+  quickDeploy,
+  runDeploy,
+  validateComponents,
+} from './metadata-deploy.ts'
+import { asRecord, asString } from './metadata-xml.ts'
+import { defaultUserId, toApiRecord } from './record-ops.ts'
+import { evaluateSoqlWithStore, parseSoql, SoqlError } from './soql.ts'
+import type { FieldDefinition, MockforceStore, OrgRecord, SObjectSchema, StoredRecord } from './types.ts'
 
-const EXT_CRED_TABLE = '__mf_ExternalCredential'
-const NAMED_CRED_TABLE = '__mf_NamedCredential'
-const CRED_SECRET_TABLE = '__mf_CredentialSecret'
-const METADATA_COMP_TABLE = '__mf_MetadataComponent'
-const DEPLOY_REQ_TABLE = '__mf_DeployRequest'
+export { handleAdminCallout } from './callout.ts'
+export { handleMetadataSoap } from './metadata-soap.ts'
 
-interface StoredExternalCredential {
-  readonly id: string
-  readonly developerName: string
-  readonly masterLabel: string
-  readonly authenticationProtocol: string
-  readonly authenticationProtocolVariant?: string
-  readonly parameters: readonly Record<string, unknown>[]
-  readonly principals: readonly {
-    readonly id: string
-    readonly principalName: string
-    readonly principalType: string
-    readonly sequenceNumber: number
-    readonly parameters: readonly Record<string, unknown>[]
-  }[]
-  readonly customHeaders: readonly Record<string, unknown>[]
-}
+// ---------------------------------------------------------------------------
+// Tooling API
+// ---------------------------------------------------------------------------
 
-interface StoredNamedCredential {
-  readonly id: string
-  readonly developerName: string
-  readonly masterLabel: string
-  readonly type: string
-  readonly calloutUrl: string
-  readonly description?: string | null
-  readonly externalCredential?: string
-  readonly customHeaders: readonly Record<string, unknown>[]
-  readonly calloutOptions: {
-    readonly allowMergeFieldsInBody: boolean
-    readonly allowMergeFieldsInHeader: boolean
-    readonly generateAuthorizationHeader: boolean
-  }
-}
+/** Objects served under `/tooling/sobjects`. */
+const TOOLING_TYPES = [
+  'ApexClass',
+  'ApexTrigger',
+  'ApexLog',
+  'Flow',
+  'ConnectedApplication',
+  'CustomObject',
+  'CustomField',
+  'ValidationRule',
+  'RecordType',
+  'RemoteProxy',
+  'CspTrustedSite',
+  'CorsWhitelistEntry',
+] as const
 
-interface StoredCredentialSecret {
-  readonly externalCredential: string
-  readonly principalName: string
-  readonly principalType: string
-  readonly credentials: Readonly<Record<string, { readonly value: string; readonly encrypted: boolean }>>
-}
+/** Tooling types whose writes go through the Metadata engine (schema changes). */
+const METADATA_BACKED = new Set(['CustomObject', 'CustomField', 'ValidationRule', 'Flow'])
 
-interface StoredMetadataComponent {
-  readonly type: string
-  readonly fullName: string
-  readonly fields: Record<string, unknown>
-}
+const PSEUDO_FIELDS = new Set(['fullname', 'metadata'])
 
 export async function handleToolingApi(
   store: MockforceStore,
@@ -67,56 +67,646 @@ export async function handleToolingApi(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<boolean> {
-  if (subPath === 'tooling/query') {
+  const userId = await defaultUserId(store, org.slug)
+  const ctx: ToolingContext = { store, org, apiVersion, ...(userId === undefined ? {} : { userId }) }
+
+  // tooling/query | tooling/queryAll | tooling/query/<locator>
+  const queryMatch = /^tooling\/(query|queryAll)(?:\/([^/]+))?$/.exec(subPath)
+  if (queryMatch !== null) {
     if (method !== 'GET') {
       sendSfError(response, 405, 'METHOD_NOT_ALLOWED', 'GET required for tooling/query')
       return true
     }
-    const q = url.searchParams.get('q')
-    if (q === null || q.trim().length === 0) {
-      sendSfError(response, 400, 'MALFORMED_QUERY', 'Missing q parameter')
-      return true
-    }
-    try {
-      const parsed = parseSoql(q)
-      const records = await store.listRecords(org.slug, parsed.object)
-      const evaluated = evaluateSoql(parsed, records, { apiVersion, includeAttributes: true })
-      sendJson(response, 200, {
-        totalSize: evaluated.totalSize,
-        done: true,
-        records: evaluated.records,
-      })
-    } catch (err) {
-      if (err instanceof SoqlError) {
-        sendSfError(response, 400, 'MALFORMED_QUERY', err.message)
-        return true
-      }
-      throw err
-    }
+    await handleToolingQuery(ctx, queryMatch[1] === 'queryAll', queryMatch[2], url, request, response)
     return true
   }
 
-  const sobjectMatch = /^tooling\/sobjects\/([A-Za-z0-9_]+)(?:\/([A-Za-z0-9]+))?$/.exec(subPath)
+  if (subPath === 'tooling/executeAnonymous' || subPath === 'tooling/executeAnonymous/') {
+    await handleExecuteAnonymous(ctx, method, url, request, response)
+    return true
+  }
+
+  if (subPath === 'tooling/sobjects') {
+    if (method !== 'GET') {
+      sendSfError(response, 405, 'METHOD_NOT_ALLOWED', 'Method not allowed')
+      return true
+    }
+    const sobjects: Record<string, unknown>[] = []
+    for (const name of TOOLING_TYPES) {
+      const schema = await store.getSchema(org.slug, name)
+      if (schema !== undefined) sobjects.push(toolingSObjectInfo(schema, apiVersion))
+    }
+    sendJson(response, 200, { encoding: 'UTF-8', maxBatchSize: 200, sobjects })
+    return true
+  }
+
+  const sobjectMatch = /^tooling\/sobjects\/([A-Za-z0-9_]+)(?:\/([A-Za-z0-9]+))?(?:\/([A-Za-z]+))?$/.exec(subPath)
   if (sobjectMatch === null) return false
-
   const resource = sobjectMatch[1]!
-  const id = sobjectMatch[2]
+  let id = sobjectMatch[2]
+  const tail = sobjectMatch[3]
 
-  if (resource === 'RemoteProxy') {
+  const schema = await store.getSchema(org.slug, resource)
+  if (schema === undefined) {
+    sendSfError(response, 404, 'NOT_FOUND', `The requested resource does not exist: sObject type '${resource}' is not supported.`)
+    return true
+  }
+
+  if (id === 'describe' && tail === undefined) {
+    if (method !== 'GET') {
+      sendSfError(response, 405, 'METHOD_NOT_ALLOWED', 'Method not allowed')
+      return true
+    }
+    sendJson(response, 200, toolingDescribe(schema, apiVersion))
+    return true
+  }
+
+  if (tail !== undefined) {
+    // tooling/sobjects/ApexLog/:id/Body
+    if (schema.name === 'ApexLog' && tail === 'Body' && method === 'GET' && id !== undefined) {
+      const rec = await store.getRecord(org.slug, 'ApexLog', id)
+      if (rec === undefined) {
+        sendSfError(response, 404, 'NOT_FOUND', 'The requested resource does not exist')
+        return true
+      }
+      sendText(response, 200, 'text/plain; charset=utf-8', String(rec.data.Body ?? ''))
+      return true
+    }
+    sendSfError(response, 404, 'NOT_FOUND', `The requested resource does not exist: ${subPath}`)
+    return true
+  }
+
+  if (schema.name === 'RemoteProxy') {
     await handleRemoteProxy(store, org, id, method, request, response)
     return true
   }
-  if (resource === 'CspTrustedSite') {
+  if (schema.name === 'CspTrustedSite') {
     await handleCspTrustedSite(store, org, id, method, request, response)
     return true
   }
-  if (resource === 'CorsWhitelistEntry') {
+  if (schema.name === 'CorsWhitelistEntry') {
     await handleCorsWhitelistEntry(store, org, id, method, request, response)
     return true
   }
 
-  return false
+  if (id === undefined) {
+    if (method === 'GET') {
+      const recent = (await store.listRecords(org.slug, schema.name)).slice(-20).map((r) => ({
+        attributes: { type: schema.name, url: `/services/data/v${apiVersion}/tooling/sobjects/${schema.name}/${r.id}` },
+        Id: r.id,
+      }))
+      sendJson(response, 200, { objectDescribe: toolingSObjectInfo(schema, apiVersion), recentItems: recent })
+      return true
+    }
+    if (method === 'POST') {
+      await toolingCreate(ctx, schema, request, response)
+      return true
+    }
+    sendSfError(response, 405, 'METHOD_NOT_ALLOWED', 'Method not allowed')
+    return true
+  }
+
+  id = id.length === 15 ? (await resolveId15(store, org.slug, schema.name, id)) ?? id : id
+  const existing = await store.getRecord(org.slug, schema.name, id)
+  if (existing === undefined) {
+    sendSfError(response, 404, 'NOT_FOUND', 'The requested resource does not exist')
+    return true
+  }
+  if (method === 'GET') {
+    const fieldsParam = url.searchParams.get('fields')
+    const fields = fieldsParam === null ? undefined : fieldsParam.split(',').map((f) => f.trim()).filter((f) => f.length > 0)
+    sendJson(response, 200, toolingRecord(schema, existing, apiVersion, fields))
+    return true
+  }
+  if (method === 'PATCH') {
+    await toolingUpdate(ctx, schema, existing, request, response)
+    return true
+  }
+  if (method === 'DELETE') {
+    if (METADATA_BACKED.has(schema.name) && typeof existing.data.FullName === 'string') {
+      await deleteComponent(ctx, schema.name, existing.data.FullName)
+    }
+    await store.deleteRecord(org.slug, schema.name, existing.id)
+    response.writeHead(204)
+    response.end()
+    return true
+  }
+  sendSfError(response, 405, 'METHOD_NOT_ALLOWED', 'Method not allowed')
+  return true
 }
+
+interface ToolingContext extends EngineContext {
+  readonly apiVersion: string
+}
+
+async function resolveId15(store: MockforceStore, orgSlug: string, sobject: string, id15: string): Promise<string | undefined> {
+  return (await store.listRecords(orgSlug, sobject)).find((r) => r.id.slice(0, 15) === id15)?.id
+}
+
+function toolingSObjectInfo(schema: SObjectSchema, apiVersion: string): Record<string, unknown> {
+  const readOnly = schema.name === 'ApexLog'
+  const base = `/services/data/v${apiVersion}/tooling/sobjects/${schema.name}`
+  return {
+    activateable: false,
+    createable: !readOnly,
+    custom: false,
+    customSetting: false,
+    deletable: true,
+    deprecatedAndHidden: false,
+    feedEnabled: false,
+    keyPrefix: schema.keyPrefix,
+    label: schema.label,
+    labelPlural: `${schema.label}s`,
+    layoutable: false,
+    mergeable: false,
+    mruEnabled: false,
+    name: schema.name,
+    queryable: true,
+    replicateable: false,
+    retrieveable: true,
+    searchable: false,
+    triggerable: false,
+    undeletable: false,
+    updateable: !readOnly,
+    urls: { rowTemplate: `${base}/{ID}`, describe: `${base}/describe`, sobject: base },
+  }
+}
+
+function toolingDescribe(schema: SObjectSchema, apiVersion: string): Record<string, unknown> {
+  const fields = schema.fields.map((f) => describeField(f))
+  for (const pseudo of ['FullName', 'Metadata']) {
+    if (METADATA_BACKED.has(schema.name) && !fields.some((f) => f.name === pseudo)) {
+      fields.push(describeField({ name: pseudo, label: pseudo, type: pseudo === 'Metadata' ? 'complexvalue' : 'string' }))
+    }
+  }
+  return { ...toolingSObjectInfo(schema, apiVersion), childRelationships: [], fields, recordTypeInfos: [] }
+}
+
+function describeField(f: FieldDefinition): Record<string, unknown> & { name: string } {
+  const isSystem = ['Id', 'CreatedDate', 'CreatedById', 'LastModifiedDate', 'LastModifiedById', 'SystemModstamp', 'IsDeleted'].includes(f.name)
+  return {
+    autoNumber: f.autoNumberFormat !== undefined,
+    calculated: f.formula !== undefined,
+    calculatedFormula: f.formula ?? null,
+    createable: !isSystem && f.formula === undefined && f.autoNumberFormat === undefined,
+    custom: /__c$/i.test(f.name),
+    defaultValue: f.defaultValue ?? null,
+    externalId: f.externalId === true,
+    label: f.label ?? f.name,
+    length: f.length ?? (f.type === 'string' || f.type === 'textarea' ? 255 : 0),
+    name: f.name,
+    nillable: f.nillable ?? !(f.required ?? false),
+    picklistValues: (f.picklistValues ?? []).map((v) => ({ active: true, defaultValue: f.defaultValue === v, label: v, validFor: null, value: v })),
+    precision: f.precision ?? 0,
+    referenceTo: f.referenceTo ?? [],
+    relationshipName: f.relationshipName ?? null,
+    restrictedPicklist: f.restrictedPicklist === true,
+    scale: f.scale ?? 0,
+    type: f.type,
+    unique: f.unique === true,
+    updateable: !isSystem && f.formula === undefined && f.autoNumberFormat === undefined,
+  }
+}
+
+function toolingRecord(schema: SObjectSchema, rec: StoredRecord, apiVersion: string, fields?: readonly string[]): Record<string, unknown> {
+  const out = toApiRecord(schema, rec, apiVersion, fields)
+  out.attributes = { type: schema.name, url: `/services/data/v${apiVersion}/tooling/sobjects/${schema.name}/${rec.id}` }
+  return out
+}
+
+/** Maps a Tooling `Metadata` + `FullName` body onto a Metadata engine component. */
+function metadataFullName(schemaName: string, body: Record<string, unknown>, existing?: StoredRecord): string | undefined {
+  const fullName = asString(body.FullName) ?? asString(existing?.data.FullName)
+  if (fullName !== undefined) return fullName
+  if (schemaName === 'CustomObject') {
+    const dev = asString(body.DeveloperName)
+    if (dev === undefined) return undefined
+    return /__(c|e|mdt|b|x)$/i.test(dev) ? dev : `${dev}__c`
+  }
+  if (schemaName === 'CustomField') {
+    const table = asString(body.TableEnumOrId)
+    const dev = asString(body.DeveloperName)
+    if (table === undefined || dev === undefined) return undefined
+    return `${table}.${/__c$/i.test(dev) ? dev : `${dev}__c`}`
+  }
+  if (schemaName === 'ValidationRule') {
+    const table = asString(body.EntityDefinitionId)
+    const name = asString(body.ValidationName)
+    return table === undefined || name === undefined ? undefined : `${table}.${name}`
+  }
+  return undefined
+}
+
+async function applyMetadataBacked(
+  ctx: ToolingContext,
+  schema: SObjectSchema,
+  fullName: string,
+  metadata: Record<string, unknown>,
+  mode: 'create' | 'update',
+  response: ServerResponse,
+): Promise<string | undefined> {
+  if ((schema.name === 'CustomField' || schema.name === 'ValidationRule') && !fullName.includes('.')) {
+    sendSfError(response, 400, 'INVALID_FIELD', `FullName must be qualified with the object name (Object.Name): ${fullName}`, ['FullName'])
+    return undefined
+  }
+  const exists = await componentExists(ctx, schema.name, fullName)
+  if (mode === 'create' && exists) {
+    sendSfError(response, 400, 'DUPLICATE_DEVELOPER_NAME', `There is already a ${schema.name} named ${fullName}.`, ['FullName'])
+    return undefined
+  }
+  const components = componentsFromCrud(schema.name, { ...metadata, fullName })
+  const problems = await validateComponents(ctx, components)
+  for (const comp of components) {
+    const p = problems.get(comp)
+    if (p !== undefined) {
+      sendSfError(response, 400, 'FIELD_INTEGRITY_EXCEPTION', p.problem, ['Metadata'])
+      return undefined
+    }
+  }
+  let id: string | undefined
+  for (const comp of components) {
+    const res = await applyComponent(ctx, comp)
+    if (comp === components[0]) id = res.id
+  }
+  if (id === undefined) {
+    // Metadata engine only creates tooling rows for custom components; keep one regardless.
+    const rec = await ctx.store.insertRecord(ctx.org.slug, schema.name, { FullName: fullName, Metadata: metadata })
+    id = rec.id
+  }
+  return id
+}
+
+async function toolingCreate(ctx: ToolingContext, schema: SObjectSchema, request: IncomingMessage, response: ServerResponse): Promise<void> {
+  const body = await readJsonObject(request)
+  if (body === undefined) {
+    sendSfError(response, 400, 'JSON_PARSER_ERROR', 'Expected a JSON object body')
+    return
+  }
+  if (METADATA_BACKED.has(schema.name)) {
+    const fullName = metadataFullName(schema.name, body)
+    const metadata = asRecord(body.Metadata)
+    if (fullName === undefined || metadata === undefined) {
+      sendSfError(response, 400, 'REQUIRED_FIELD_MISSING', `Required fields are missing: [FullName, Metadata]`, ['FullName', 'Metadata'])
+      return
+    }
+    const id = await applyMetadataBacked(ctx, schema, fullName, metadata, 'create', response)
+    if (id !== undefined) sendJson(response, 201, { id, success: true, errors: [], warnings: [], infos: [] })
+    return
+  }
+
+  const unknown = Object.keys(body).filter(
+    (k) => !PSEUDO_FIELDS.has(k.toLowerCase()) && !schema.fields.some((f) => f.name.toLowerCase() === k.toLowerCase()),
+  )
+  if (unknown.length > 0) {
+    sendSfError(response, 400, 'INVALID_FIELD', `No such column '${unknown[0]}' on sobject of type ${schema.name}`, [unknown[0]!])
+    return
+  }
+  const data: Record<string, unknown> = { ...body }
+  if (schema.name === 'ApexClass' || schema.name === 'ApexTrigger') {
+    const src = asString(data.Body)
+    if (src === undefined) {
+      sendSfError(response, 400, 'REQUIRED_FIELD_MISSING', 'Required fields are missing: [Body]', ['Body'])
+      return
+    }
+    const compile = checkApexSyntax(src)
+    if (compile !== undefined) {
+      sendSfError(response, 400, 'COMPILE_FAILED', `Line: ${compile.line}, Column: ${compile.column}: ${compile.problem}`, ['Body'])
+      return
+    }
+    if (schema.name === 'ApexClass') data.Name = asString(data.Name) ?? apexClassName(src)
+    else {
+      data.Name = asString(data.Name) ?? /\btrigger\s+(\w+)/i.exec(src)?.[1]
+      data.TableEnumOrId = asString(data.TableEnumOrId) ?? triggerSObject(src)
+    }
+    data.ApiVersion = typeof data.ApiVersion === 'number' ? data.ApiVersion : Number(ctx.apiVersion)
+    data.Status = asString(data.Status) ?? 'Active'
+    data.LengthWithoutComments = apexLengthWithoutComments(src)
+  }
+  for (const f of schema.fields) {
+    if (data[f.name] === undefined && f.defaultValue !== undefined) data[f.name] = f.defaultValue
+  }
+  const missing = schema.fields.filter((f) => f.required === true && (data[f.name] === undefined || data[f.name] === null || data[f.name] === ''))
+  if (missing.length > 0) {
+    sendSfError(response, 400, 'REQUIRED_FIELD_MISSING', `Required fields are missing: [${missing.map((f) => f.name).join(', ')}]`, missing.map((f) => f.name))
+    return
+  }
+  for (const f of schema.fields.filter((x) => x.unique === true)) {
+    if (data[f.name] === undefined) continue
+    const dup = (await ctx.store.listRecords(ctx.org.slug, schema.name)).find(
+      (r) => String(r.data[f.name] ?? '').toLowerCase() === String(data[f.name]).toLowerCase(),
+    )
+    if (dup !== undefined) {
+      sendSfError(response, 400, 'DUPLICATE_VALUE', `duplicate value found: ${f.name} duplicates value on record with id: ${dup.id}`, [f.name])
+      return
+    }
+  }
+  const inserted = await ctx.store.insertRecord(ctx.org.slug, schema.name, {
+    ...(ctx.userId === undefined ? {} : { CreatedById: ctx.userId, LastModifiedById: ctx.userId }),
+    ...data,
+  })
+  sendJson(response, 201, { id: inserted.id, success: true, errors: [], warnings: [], infos: [] })
+}
+
+async function toolingUpdate(
+  ctx: ToolingContext,
+  schema: SObjectSchema,
+  existing: StoredRecord,
+  request: IncomingMessage,
+  response: ServerResponse,
+): Promise<void> {
+  const body = await readJsonObject(request)
+  if (body === undefined) {
+    sendSfError(response, 400, 'JSON_PARSER_ERROR', 'Expected a JSON object body')
+    return
+  }
+  if (METADATA_BACKED.has(schema.name)) {
+    const fullName = asString(existing.data.FullName)
+    const metadata = asRecord(body.Metadata)
+    if (fullName === undefined || metadata === undefined) {
+      sendSfError(response, 400, 'FIELD_INTEGRITY_EXCEPTION', `Only the Metadata field may be updated on ${schema.name}`, ['Metadata'])
+      return
+    }
+    const id = await applyMetadataBacked(ctx, schema, fullName, metadata, 'update', response)
+    if (id === undefined) return
+    if (id !== existing.id) await ctx.store.updateRecord(ctx.org.slug, schema.name, existing.id, { Metadata: metadata })
+    response.writeHead(204)
+    response.end()
+    return
+  }
+  const unknown = Object.keys(body).filter((k) => !schema.fields.some((f) => f.name.toLowerCase() === k.toLowerCase()))
+  if (unknown.length > 0) {
+    sendSfError(response, 400, 'INVALID_FIELD', `No such column '${unknown[0]}' on sobject of type ${schema.name}`, [unknown[0]!])
+    return
+  }
+  const patch: Record<string, unknown> = { ...body, ...(ctx.userId === undefined ? {} : { LastModifiedById: ctx.userId }) }
+  if ((schema.name === 'ApexClass' || schema.name === 'ApexTrigger') && typeof body.Body === 'string') {
+    const compile = checkApexSyntax(body.Body)
+    if (compile !== undefined) {
+      sendSfError(response, 400, 'COMPILE_FAILED', `Line: ${compile.line}, Column: ${compile.column}: ${compile.problem}`, ['Body'])
+      return
+    }
+    patch.LengthWithoutComments = apexLengthWithoutComments(body.Body)
+    if (schema.name === 'ApexTrigger') patch.TableEnumOrId = triggerSObject(body.Body) ?? existing.data.TableEnumOrId ?? null
+  }
+  await ctx.store.updateRecord(ctx.org.slug, schema.name, existing.id, patch)
+  response.writeHead(204)
+  response.end()
+}
+
+function parseBatchSize(header: string | string[] | undefined): number {
+  const val = Array.isArray(header) ? header[0] : header
+  const match = val === undefined ? null : /batchSize=(\d+)/i.exec(val)
+  const n = match?.[1] === undefined ? 2000 : Number(match[1])
+  return n > 0 ? Math.min(n, 2000) : 2000
+}
+
+async function handleToolingQuery(
+  ctx: ToolingContext,
+  queryAll: boolean,
+  locator: string | undefined,
+  url: URL,
+  request: IncomingMessage,
+  response: ServerResponse,
+): Promise<void> {
+  const batchSize = parseBatchSize(request.headers['sforce-query-options'])
+  if (locator !== undefined) {
+    const decoded = decodeURIComponent(locator)
+    const cursor = await ctx.store.getCursor(ctx.org.slug, decoded)
+    if (cursor === undefined) {
+      sendSfError(response, 400, 'INVALID_QUERY_LOCATOR', `invalid query locator: ${decoded}`)
+      return
+    }
+    const entityType = asString(asRecord(cursor.records[0]?.attributes)?.type) ?? null
+    await sendToolingPage(ctx, cursor.records, cursor.totalSize, cursor.offset, batchSize, entityType, response)
+    return
+  }
+  const q = url.searchParams.get('q')
+  if (q === null || q.trim().length === 0) {
+    sendSfError(response, 400, 'MALFORMED_QUERY', 'Missing q parameter')
+    return
+  }
+  try {
+    const parsed = parseSoql(q)
+    const schema = await ctx.store.getSchema(ctx.org.slug, parsed.object)
+    if (schema === undefined) {
+      sendSfError(response, 400, 'INVALID_TYPE', `sObject type '${parsed.object}' is not supported.`)
+      return
+    }
+    const evaluated = await evaluateSoqlWithStore(parsed, ctx.store, ctx.org.slug, {
+      apiVersion: ctx.apiVersion,
+      includeAttributes: true,
+      includeDeleted: queryAll,
+    })
+    const records = evaluated.records.map((r) => retargetAttributes(r, ctx.apiVersion))
+    const entityTypeName = parsed.hasAggregates || parsed.isCount ? null : schema.name
+    if (parsed.isCount) {
+      sendJson(response, 200, { size: evaluated.totalSize, totalSize: evaluated.totalSize, done: true, queryLocator: null, entityTypeName, records: [] })
+      return
+    }
+    await sendToolingPage(ctx, records, records.length, 0, batchSize, entityTypeName, response)
+  } catch (err) {
+    if (err instanceof SoqlError) {
+      sendSfError(response, 400, 'MALFORMED_QUERY', err.message)
+      return
+    }
+    throw err
+  }
+}
+
+function retargetAttributes(rec: Record<string, unknown>, apiVersion: string): Record<string, unknown> {
+  const attrs = asRecord(rec.attributes)
+  if (attrs === undefined || typeof attrs.url !== 'string') return rec
+  const out: Record<string, unknown> = {
+    ...rec,
+    attributes: { ...attrs, url: attrs.url.replace(`/services/data/v${apiVersion}/sobjects/`, `/services/data/v${apiVersion}/tooling/sobjects/`) },
+  }
+  for (const [k, v] of Object.entries(out)) {
+    if (k !== 'attributes' && asRecord(v)?.attributes !== undefined) out[k] = retargetAttributes(v as Record<string, unknown>, apiVersion)
+  }
+  return out
+}
+
+async function sendToolingPage(
+  ctx: ToolingContext,
+  all: readonly Record<string, unknown>[],
+  totalSize: number,
+  offset: number,
+  batchSize: number,
+  entityTypeName: string | null,
+  response: ServerResponse,
+): Promise<void> {
+  const slice = all.slice(offset, offset + batchSize)
+  const nextOffset = offset + slice.length
+  const done = nextOffset >= all.length
+  let locator: string | null = null
+  if (!done) {
+    locator = `01g${randomBytes(6).toString('hex')}-${nextOffset}`
+    await ctx.store.saveCursor({ locator, orgSlug: ctx.org.slug, records: all, totalSize, offset: nextOffset })
+  }
+  sendJson(response, 200, {
+    size: totalSize,
+    totalSize,
+    done,
+    queryLocator: locator,
+    ...(locator === null ? {} : { nextRecordsUrl: `/services/data/v${ctx.apiVersion}/tooling/query/${locator}` }),
+    entityTypeName,
+    records: slice,
+  })
+}
+
+async function handleExecuteAnonymous(
+  ctx: ToolingContext,
+  method: string,
+  url: URL,
+  request: IncomingMessage,
+  response: ServerResponse,
+): Promise<void> {
+  let src: string | undefined
+  if (method === 'GET') {
+    src = url.searchParams.get('anonymousBody') ?? undefined
+  } else if (method === 'POST') {
+    const body = await readJsonObject(request)
+    src = typeof body?.anonymousBody === 'string' ? body.anonymousBody : (url.searchParams.get('anonymousBody') ?? undefined)
+  } else {
+    sendSfError(response, 405, 'METHOD_NOT_ALLOWED', 'Method not allowed')
+    return
+  }
+  if (src === undefined) {
+    sendSfError(response, 400, 'MISSING_ARGUMENT', 'anonymousBody is required')
+    return
+  }
+  const user = ctx.userId === undefined ? undefined : await ctx.store.getRecord(ctx.org.slug, 'User', ctx.userId)
+  const run = runAnonymousApex(src, {
+    apiVersion: ctx.apiVersion,
+    ...(ctx.userId === undefined ? {} : { userId: ctx.userId }),
+    ...(typeof user?.data.Username === 'string' ? { username: user.data.Username } : {}),
+  })
+  const log = await ctx.store.insertRecord(ctx.org.slug, 'ApexLog', {
+    Operation: `/services/data/v${ctx.apiVersion}/tooling/executeAnonymous/`,
+    Request: 'API',
+    Application: 'Unknown',
+    Location: 'Monitoring',
+    Status: run.result.success ? 'Success' : (run.result.exceptionMessage ?? run.result.compileProblem ?? 'Failed'),
+    DurationMilliseconds: run.durationMs,
+    LogLength: Buffer.byteLength(run.log),
+    LogUserId: ctx.userId ?? null,
+    StartTime: new Date().toISOString(),
+    Body: run.log,
+  })
+  sendJson(response, 200, run.result, { 'x-mockforce-apexlog-id': log.id })
+}
+
+// ---------------------------------------------------------------------------
+// Metadata REST deployRequest
+// ---------------------------------------------------------------------------
+
+/**
+ * `POST /metadata/deployRequest` (multipart `json` + `file` parts, or a raw
+ * zip), `GET /metadata/deployRequest/:id[?includeDetails=true]`,
+ * `PATCH /metadata/deployRequest/:id` (cancel) and
+ * `POST /metadata/deployRequest/:validatedId?quickDeploy=true`.
+ */
+export async function handleMetadataDeployRequest(
+  store: MockforceStore,
+  org: OrgRecord,
+  deployId: string | undefined,
+  method: string,
+  request: IncomingMessage,
+  response: ServerResponse,
+): Promise<void> {
+  const url = new URL(request.url ?? '/', 'http://mockforce.local')
+  const userId = await defaultUserId(store, org.slug)
+  const ctx: EngineContext = { store, org, ...(userId === undefined ? {} : { userId }) }
+  const includeDetails = url.searchParams.get('includeDetails') === 'true'
+
+  if (deployId !== undefined && (method === 'GET' || method === 'PATCH')) {
+    const record = await loadDeploy(ctx, deployId)
+    if (record === undefined) {
+      sendSfError(response, 404, 'NOT_FOUND', 'The requested resource does not exist')
+      return
+    }
+    if (method === 'PATCH') await readBodyBuffer(request)
+    sendJson(response, method === 'PATCH' ? 202 : 200, deployView(record, includeDetails || method === 'PATCH'))
+    return
+  }
+
+  if (method === 'POST' && deployId !== undefined) {
+    if (url.searchParams.get('quickDeploy') !== 'true') {
+      sendSfError(response, 400, 'INVALID_INPUT', 'POST to a deploy request id requires ?quickDeploy=true')
+      return
+    }
+    const res = await quickDeploy(ctx, deployId)
+    if ('error' in res) {
+      sendSfError(response, 400, 'INVALID_ID_FIELD', res.error)
+      return
+    }
+    sendJson(response, 201, deployView(res, false))
+    return
+  }
+
+  if (method === 'POST') {
+    const bodyBuf = await readBodyBuffer(request)
+    const parts = parseDeployBody(bodyBuf, request.headers['content-type'])
+    if (parts.zip === undefined) {
+      sendSfError(response, 400, 'INVALID_INPUT', 'Expected a zip file: multipart/form-data with a "file" part, or an application/zip body')
+      return
+    }
+    const options = parseDeployOptions(asRecord(parts.json?.deployOptions) ?? parts.json)
+    const record = await runDeploy(ctx, parts.zip, options)
+    sendJson(response, 201, deployView(record, false))
+    return
+  }
+
+  sendSfError(response, 405, 'METHOD_NOT_ALLOWED', 'Method not allowed')
+}
+
+function parseDeployBody(
+  buf: Buffer,
+  contentType: string | undefined,
+): { zip?: Buffer; json?: Record<string, unknown> } {
+  const boundary = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType ?? '')
+  if (boundary !== null && /multipart\//i.test(contentType ?? '')) {
+    const delimiter = Buffer.from(`--${boundary[1] ?? boundary[2]}`)
+    const out: { zip?: Buffer; json?: Record<string, unknown> } = {}
+    let pos = buf.indexOf(delimiter)
+    while (pos >= 0) {
+      const partStart = pos + delimiter.length
+      if (buf.subarray(partStart, partStart + 2).toString() === '--') break
+      const next = buf.indexOf(delimiter, partStart)
+      if (next < 0) break
+      // Part = CRLF headers CRLF CRLF body CRLF
+      const part = buf.subarray(partStart + 2, next - 2)
+      const headerEnd = part.indexOf('\r\n\r\n')
+      if (headerEnd >= 0) {
+        const headers = part.subarray(0, headerEnd).toString('utf8')
+        const content = part.subarray(headerEnd + 4)
+        const name = /name="([^"]*)"/i.exec(headers)?.[1]
+        const isZip = /application\/(zip|octet-stream|x-zip)/i.test(headers) || /filename=/i.test(headers) || name === 'file'
+        if (isZip && content.subarray(0, 2).toString('latin1') === 'PK') {
+          out.zip = Buffer.from(content)
+        } else if (name === 'json' || /application\/json/i.test(headers)) {
+          try {
+            out.json = asRecord(JSON.parse(content.toString('utf8')))
+          } catch {
+            // ignore malformed options
+          }
+        }
+      }
+      pos = next
+    }
+    if (out.zip === undefined) {
+      const idx = buf.indexOf(Buffer.from([0x50, 0x4b, 0x03, 0x04]))
+      if (idx >= 0) out.zip = buf.subarray(idx)
+    }
+    return out
+  }
+  const idx = buf.indexOf(Buffer.from([0x50, 0x4b, 0x03, 0x04]))
+  return idx < 0 ? {} : { zip: idx === 0 ? buf : buf.subarray(idx) }
+}
+
+// ---------------------------------------------------------------------------
+// Setup allowlists (RemoteProxy / CspTrustedSite / CorsWhitelistEntry)
+// ---------------------------------------------------------------------------
 
 async function handleRemoteProxy(
   store: MockforceStore,
@@ -335,6 +925,11 @@ async function handleCorsWhitelistEntry(
   }
   sendSfError(response, 405, 'METHOD_NOT_ALLOWED', 'Method not allowed')
 }
+
+
+// ---------------------------------------------------------------------------
+// Connect API: Named Credentials
+// ---------------------------------------------------------------------------
 
 export async function handleConnectNamedCredentials(
   store: MockforceStore,
@@ -600,331 +1195,6 @@ export async function handleConnectNamedCredentials(
   return false
 }
 
-export async function handleMetadataSoap(
-  store: MockforceStore,
-  org: OrgRecord,
-  request: IncomingMessage,
-  response: ServerResponse,
-): Promise<void> {
-  const raw = await readBodyBuffer(request)
-  const xml = raw.toString('utf8')
-  const tagValues = (tag: string): string[] =>
-    [...xml.matchAll(new RegExp(`<(?:[\\w.-]+:)?${tag}>([^<]*)</(?:[\\w.-]+:)?${tag}>`, 'g'))].flatMap((m) =>
-      m[1] === undefined ? [] : [m[1]],
-    )
-
-  const allComponents = (await store.listRecords(org.slug, METADATA_COMP_TABLE)).map(
-    (r) => r.data as unknown as StoredMetadataComponent,
-  )
-
-  if (xml.includes('readMetadata')) {
-    const type = tagValues('type')[0] ?? ''
-    const fullNames = tagValues('fullNames')
-    const recordsXml = fullNames
-      .map((fullName) => {
-        const comp = allComponents.find((c) => c.type === type && c.fullName === fullName)
-        if (comp === undefined) return '<records xsi:nil="true"/>'
-        const safeFields = { ...comp.fields }
-        delete safeFields.consumerSecret
-        return `<records>${serializeSoapFields(comp.fullName, safeFields)}</records>`
-      })
-      .join('')
-    response.writeHead(200, { 'content-type': 'text/xml; charset=UTF-8' })
-    response.end(
-      `<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><soapenv:Body><readMetadataResponse><result>${recordsXml}</result></readMetadataResponse></soapenv:Body></soapenv:Envelope>`,
-    )
-    return
-  }
-
-  if (xml.includes('listMetadata')) {
-    const type = tagValues('type')[0] ?? ''
-    const resultsXml = allComponents
-      .filter((c) => c.type === type)
-      .map(
-        (c) =>
-          `<result><fullName>${escapeXml(c.fullName)}</fullName><type>${escapeXml(c.type)}</type><fileName>${escapeXml(c.fullName)}</fileName></result>`,
-      )
-      .join('')
-    response.writeHead(200, { 'content-type': 'text/xml; charset=UTF-8' })
-    response.end(
-      `<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body><listMetadataResponse>${resultsXml}</listMetadataResponse></soapenv:Body></soapenv:Envelope>`,
-    )
-    return
-  }
-
-  response.writeHead(500, { 'content-type': 'text/xml; charset=UTF-8' })
-  response.end(
-    `<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body><soapenv:Fault><faultcode>UNKNOWN</faultcode><faultstring>Unsupported Metadata SOAP operation</faultstring></soapenv:Fault></soapenv:Body></soapenv:Envelope>`,
-  )
-}
-
-export async function handleMetadataDeployRequest(
-  store: MockforceStore,
-  org: OrgRecord,
-  deployId: string | undefined,
-  method: string,
-  request: IncomingMessage,
-  response: ServerResponse,
-): Promise<void> {
-  if (method === 'GET' && deployId !== undefined) {
-    const rec = await store.getRecord(org.slug, DEPLOY_REQ_TABLE, deployId)
-    if (rec === undefined) {
-      sendSfError(response, 404, 'NOT_FOUND', 'Deploy request was not found')
-      return
-    }
-    sendJson(response, 200, rec.data)
-    return
-  }
-
-  if (method === 'POST' && deployId === undefined) {
-    const bodyBuf = await readBodyBuffer(request)
-    const zipBuf = extractZipFromMultipartOrRaw(bodyBuf)
-    const entries = zipBuf === undefined ? [] : readZipEntries(zipBuf)
-    const componentSuccesses: Array<{ fullName: string; componentType: string; success: boolean }> = []
-
-    for (const entry of entries) {
-      const text = entry.data.toString('utf8')
-      if (entry.name.endsWith('destructiveChanges.xml') || entry.name.endsWith('destructiveChangesPost.xml')) {
-        const typeBlocks = [...text.matchAll(/<types>([\s\S]*?)<\/types>/g)]
-        for (const block of typeBlocks) {
-          const inner = block[1] ?? ''
-          const typeName = /<name>([^<]+)<\/name>/.exec(inner)?.[1]?.trim()
-          const members = [...inner.matchAll(/<members>([^<]+)<\/members>/g)].map((m) => m[1]!.trim())
-          if (typeName === undefined) continue
-          const existing = await store.listRecords(org.slug, METADATA_COMP_TABLE)
-          for (const member of members) {
-            const match = existing.find((r) => {
-              const d = r.data as unknown as StoredMetadataComponent
-              return d.type === typeName && d.fullName === member
-            })
-            if (match !== undefined) {
-              await store.deleteRecord(org.slug, METADATA_COMP_TABLE, match.id)
-              if (typeName === 'ExternalClientApplication') {
-                const ecaRow = await store.findRecordByField(org.slug, 'ExternalClientApplication', 'DeveloperName', member)
-                if (ecaRow !== undefined) await store.deleteRecord(org.slug, 'ExternalClientApplication', ecaRow.id)
-              }
-              componentSuccesses.push({ fullName: member, componentType: typeName, success: true })
-            }
-          }
-        }
-        continue
-      }
-
-      if (entry.name.endsWith('/') || entry.name.endsWith('package.xml')) continue
-
-      const rootTag = /<([A-Za-z][A-Za-z0-9]*)\b[^>]*xmlns="http:\/\/soap\.sforce\.com\/2006\/04\/metadata"/.exec(text)?.[1]
-      if (rootTag === undefined) continue
-      const fullName = metadataFullNameFromPath(entry.name)
-      const fields = parseFlatMetadataXmlFields(text)
-      const existing = await store.listRecords(org.slug, METADATA_COMP_TABLE)
-      const match = existing.find((r) => {
-        const d = r.data as unknown as StoredMetadataComponent
-        return d.type === rootTag && d.fullName === fullName
-      })
-      const prevFields = (match?.data as unknown as StoredMetadataComponent | undefined)?.fields ?? {}
-
-      if (rootTag === 'ExternalClientApplication') {
-        if (typeof fields.orgScopedExternalApp !== 'string' || fields.orgScopedExternalApp.length === 0) {
-          fields.orgScopedExternalApp =
-            typeof prevFields.orgScopedExternalApp === 'string'
-              ? prevFields.orgScopedExternalApp
-              : `${org.id}:${fullName}`
-        }
-        const ecaData = {
-          DeveloperName: fullName,
-          MasterLabel: typeof fields.label === 'string' ? fields.label : fullName,
-          ContactEmail: typeof fields.contactEmail === 'string' ? fields.contactEmail : null,
-          Description: typeof fields.description === 'string' ? fields.description : null,
-        }
-        const ecaExisting = await store.findRecordByField(org.slug, 'ExternalClientApplication', 'DeveloperName', fullName)
-        if (ecaExisting !== undefined) {
-          await store.updateRecord(org.slug, 'ExternalClientApplication', ecaExisting.id, ecaData)
-        } else {
-          await store.insertRecord(org.slug, 'ExternalClientApplication', ecaData)
-        }
-      }
-
-      if (rootTag === 'ExtlClntAppOauthSettings') {
-        if (typeof fields.oauthLink !== 'string' || fields.oauthLink.length === 0) {
-          fields.oauthLink =
-            typeof prevFields.oauthLink === 'string'
-              ? prevFields.oauthLink
-              : `${generateSalesforceId('888')}:${fullName}`
-        }
-      }
-
-      if (rootTag === 'ExtlClntAppGlobalOauthSettings') {
-        if (typeof fields.consumerKey !== 'string' || fields.consumerKey.length === 0) {
-          fields.consumerKey =
-            typeof prevFields.consumerKey === 'string'
-              ? prevFields.consumerKey
-              : `3MVG9MOCK${randomBytes(16).toString('hex')}`
-        }
-        if (typeof fields.consumerSecret !== 'string' || fields.consumerSecret.length === 0) {
-          fields.consumerSecret =
-            typeof prevFields.consumerSecret === 'string'
-              ? prevFields.consumerSecret
-              : randomBytes(20).toString('hex')
-        }
-      }
-
-      const comp: StoredMetadataComponent = { type: rootTag, fullName, fields }
-      if (match !== undefined) {
-        await store.updateRecord(org.slug, METADATA_COMP_TABLE, match.id, comp as unknown as Record<string, unknown>)
-      } else {
-        await store.insertRecord(org.slug, METADATA_COMP_TABLE, comp as unknown as Record<string, unknown>)
-      }
-      componentSuccesses.push({ fullName, componentType: rootTag, success: true })
-    }
-
-    const id = generateSalesforceId('0Af')
-    const deployResult = {
-      id,
-      deployResult: {
-        id,
-        done: true,
-        success: true,
-        status: 'Succeeded',
-        numberComponentsTotal: componentSuccesses.length,
-        numberComponentsDeployed: componentSuccesses.length,
-        numberComponentErrors: 0,
-        details: {
-          componentSuccesses,
-          componentFailures: [],
-        },
-      },
-    }
-    await store.insertRecord(org.slug, DEPLOY_REQ_TABLE, deployResult, id)
-    sendJson(response, 201, { id })
-    return
-  }
-
-  sendSfError(response, 405, 'METHOD_NOT_ALLOWED', 'Method not allowed')
-}
-
-/**
- * Simulates an Apex `Http.send()` outbound callout using a deployed
- * `NamedCredential` + `ExternalCredential` + `ExternalCredentialSecret`.
- */
-export async function handleAdminCallout(
-  store: MockforceStore,
-  org: OrgRecord,
-  request: IncomingMessage,
-  response: ServerResponse,
-): Promise<void> {
-  const body = await readJsonObject(request)
-  const namedCredName = typeof body?.namedCredential === 'string' ? body.namedCredential : undefined
-  if (namedCredName === undefined) {
-    sendJson(response, 400, { error: 'namedCredential is required' })
-    return
-  }
-
-  const allNamed = await store.listRecords(org.slug, NAMED_CRED_TABLE)
-  const ncRec = allNamed.find((r) => (r.data as unknown as StoredNamedCredential).developerName === namedCredName)
-  if (ncRec === undefined) {
-    sendJson(response, 404, { error: `NamedCredential '${namedCredName}' not found in org '${org.slug}'` })
-    return
-  }
-  const nc = ncRec.data as unknown as StoredNamedCredential
-
-  const calloutPath = typeof body?.path === 'string' ? body.path : ''
-  const targetUrl = `${nc.calloutUrl.replace(/\/+$/, '')}${calloutPath.startsWith('/') || calloutPath === '' ? calloutPath : `/${calloutPath}`}`
-  const method = typeof body?.method === 'string' ? body.method.toUpperCase() : 'GET'
-
-  const headers: Record<string, string> = {}
-  for (const h of nc.customHeaders) {
-    if (typeof h.headerName === 'string' && typeof h.headerValue === 'string') {
-      headers[h.headerName] = h.headerValue
-    }
-  }
-  const extraHeaders = asObject(body?.headers)
-  if (extraHeaders !== undefined) {
-    for (const [k, v] of Object.entries(extraHeaders)) {
-      if (typeof v === 'string') headers[k] = v
-    }
-  }
-
-  let tokenAcquired = false
-  if (nc.externalCredential !== undefined && nc.calloutOptions.generateAuthorizationHeader) {
-    const allExt = await store.listRecords(org.slug, EXT_CRED_TABLE)
-    const ecRec = allExt.find((r) => (r.data as unknown as StoredExternalCredential).developerName === nc.externalCredential)
-    const ec = ecRec?.data as unknown as StoredExternalCredential | undefined
-    if (ec !== undefined && ec.authenticationProtocol === 'OAuth') {
-      const authParam = ec.parameters.find((p) => p.parameterType === 'AuthProviderUrl' || p.parameterName === 'AuthProviderUrl')
-      const tokenUrl = typeof authParam?.parameterValue === 'string' ? authParam.parameterValue : undefined
-      const allSecrets = await store.listRecords(org.slug, CRED_SECRET_TABLE)
-      const secretRec = allSecrets.find(
-        (r) => (r.data as unknown as StoredCredentialSecret).externalCredential === ec.developerName,
-      )
-      const secret = secretRec?.data as unknown as StoredCredentialSecret | undefined
-
-      if (tokenUrl !== undefined && secret !== undefined) {
-        const clientId = secret.credentials.clientId?.value ?? ''
-        const clientSecret = secret.credentials.clientSecret?.value ?? ''
-        const basic = Buffer.from(`${clientId}:${clientSecret}`).toString('base64')
-        const tokenRes = await fetch(tokenUrl, {
-          method: 'POST',
-          headers: {
-            authorization: `Basic ${basic}`,
-            'content-type': 'application/x-www-form-urlencoded',
-          },
-          body: new URLSearchParams({
-            grant_type: 'client_credentials',
-            client_id: clientId,
-            client_secret: clientSecret,
-          }),
-        })
-        if (!tokenRes.ok) {
-          sendJson(response, 502, {
-            error: `OAuth token request to ${tokenUrl} failed with HTTP ${tokenRes.status}`,
-            detail: await tokenRes.text(),
-          })
-          return
-        }
-        const tokenJson = (await tokenRes.json()) as { access_token?: string }
-        if (typeof tokenJson.access_token === 'string') {
-          headers.authorization = `Bearer ${tokenJson.access_token}`
-          tokenAcquired = true
-        }
-      }
-    }
-  }
-
-  let requestBody: string | undefined
-  if (body?.body !== undefined && method !== 'GET' && method !== 'HEAD') {
-    if (typeof body.body === 'string') {
-      requestBody = body.body
-    } else {
-      requestBody = JSON.stringify(body.body)
-      if (!('content-type' in headers) && !('Content-Type' in headers)) {
-        headers['content-type'] = 'application/json'
-      }
-    }
-  }
-
-  const upstream = await fetch(targetUrl, {
-    method,
-    headers,
-    ...(requestBody === undefined ? {} : { body: requestBody }),
-  })
-  const text = await upstream.text()
-  let parsedBody: unknown = text
-  try {
-    parsedBody = JSON.parse(text)
-  } catch {
-    // leave as string
-  }
-
-  sendJson(response, 200, {
-    namedCredential: nc.developerName,
-    targetUrl,
-    method,
-    tokenAcquired,
-    status: upstream.status,
-    ok: upstream.ok,
-    body: parsedBody,
-  })
-}
 
 async function syncPrincipalRecords(
   store: MockforceStore,
@@ -1057,113 +1327,6 @@ function parseCredentialSecretBody(body: Record<string, unknown> | undefined): S
   return { externalCredential, principalName, principalType, credentials }
 }
 
-/** Minimal pure-Node ZIP local-file-header reader (supports Stored=0 & Deflate=8). */
-function readZipEntries(buf: Buffer): Array<{ name: string; data: Buffer }> {
-  const entries: Array<{ name: string; data: Buffer }> = []
-  let offset = 0
-  while (offset + 30 <= buf.length) {
-    const sig = buf.readUInt32LE(offset)
-    if (sig !== 0x04034b50) break
-    const compression = buf.readUInt16LE(offset + 8)
-    const compressedSize = buf.readUInt32LE(offset + 18)
-    const nameLen = buf.readUInt16LE(offset + 26)
-    const extraLen = buf.readUInt16LE(offset + 28)
-    const nameStart = offset + 30
-    const name = buf.subarray(nameStart, nameStart + nameLen).toString('utf8')
-    const dataStart = nameStart + nameLen + extraLen
-    const rawSlice = buf.subarray(dataStart, dataStart + compressedSize)
-    const data = compression === 8 ? inflateRawSync(rawSlice) : Buffer.from(rawSlice)
-    entries.push({ name, data })
-    offset = dataStart + compressedSize
-  }
-  return entries
-}
-
-function extractZipFromMultipartOrRaw(buf: Buffer): Buffer | undefined {
-  const sig = Buffer.from([0x50, 0x4b, 0x03, 0x04])
-  const idx = buf.indexOf(sig)
-  return idx < 0 ? undefined : buf.subarray(idx)
-}
-
-function metadataFullNameFromPath(path: string): string {
-  const base = path.split('/').pop() ?? path
-  return base.replace(/\.[^.]+(?:-meta\.xml)?$/, '').replace(/\.[a-zA-Z]+$/, '')
-}
-
-function parseFlatMetadataXmlFields(xml: string): Record<string, unknown> {
-  const fields: Record<string, unknown> = {}
-  const inner = xml.replace(/^[\s\S]*?<[A-Za-z][A-Za-z0-9]*\b[^>]*>/, '').replace(/<\/[A-Za-z][A-Za-z0-9]*>\s*$/, '')
-  for (const match of inner.matchAll(/<([A-Za-z][A-Za-z0-9_]*)>([^<]*)<\/\1>/g)) {
-    const key = match[1]!
-    const val = match[2]!.trim()
-    if (key in fields) {
-      const existing = fields[key]
-      fields[key] = Array.isArray(existing) ? [...existing, val] : [existing, val]
-    } else {
-      fields[key] = val
-    }
-  }
-  return fields
-}
-
-function serializeSoapFields(fullName: string, fields: Record<string, unknown>): string {
-  const parts = [`<fullName>${escapeXml(fullName)}</fullName>`]
-  for (const [k, v] of Object.entries(fields)) {
-    if (k === 'fullName' || v === undefined || v === null) continue
-    if (Array.isArray(v)) {
-      for (const item of v) {
-        parts.push(`<${k}>${escapeXml(String(item))}</${k}>`)
-      }
-    } else {
-      parts.push(`<${k}>${escapeXml(String(v))}</${k}>`)
-    }
-  }
-  return parts.join('')
-}
-
-function escapeXml(value: string): string {
-  return value
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&apos;')
-}
-
 function asObject(val: unknown): Record<string, unknown> | undefined {
   return val !== null && typeof val === 'object' && !Array.isArray(val) ? (val as Record<string, unknown>) : undefined
-}
-
-async function readBodyBuffer(request: IncomingMessage): Promise<Buffer> {
-  const chunks: Buffer[] = []
-  for await (const chunk of request) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer))
-  }
-  return Buffer.concat(chunks)
-}
-
-async function readJsonObject(request: IncomingMessage): Promise<Record<string, unknown> | undefined> {
-  const raw = (await readBodyBuffer(request)).toString('utf8')
-  if (raw.trim().length === 0) return {}
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    return asObject(parsed)
-  } catch {
-    return undefined
-  }
-}
-
-function sendJson(response: ServerResponse, status: number, body: unknown): void {
-  const payload = JSON.stringify(body)
-  response.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'content-length': Buffer.byteLength(payload),
-    'cache-control': 'no-store',
-    'x-content-type-options': 'nosniff',
-  })
-  response.end(payload)
-}
-
-function sendSfError(response: ServerResponse, status: number, errorCode: string, message: string): void {
-  sendJson(response, status, [{ message, errorCode }])
 }

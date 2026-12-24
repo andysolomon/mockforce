@@ -1,17 +1,19 @@
 {
-  "commit": "b449ee1",
-  "uncommitted": true,
+  "commit": "50024e7",
+  "uncommitted": false,
   "covered": {
-    "apps/server/src/http.ts": "006b293d6f7de959d22f3a0a1757eb88e640d4730d98b71f0b1af7234b3a06ad",
-    "apps/server/src/mockforce/avro.ts": "2433d38a7064a470070e68fee2d0e68b61b008723a95a2f079a717a6e2326c13",
-    "apps/server/src/mockforce/bulk.ts": "5aa6eb2c3a54ab139a9625c2db8dfe65ffd137b4b69ab40e942d9ae5d81d5aa5",
-    "apps/server/src/mockforce/defaults.ts": "39b6ea7b46aa6e183f4e3c033739e647b0c848a087fd0d1470a93c9000fecd82",
-    "apps/server/src/mockforce/event-bus.ts": "98b324930429c1f83f7d0d9e67945460ec65e53937c5ebdb2e9fff7da8181913",
-    "apps/server/src/mockforce/ids.ts": "31d600f0fe97bc3a49e5fffb9b89b149d7a294217326802ce73625bc265523fb",
-    "apps/server/src/mockforce/postgres-store.ts": "750bf70db95b12292e230ab61934592928e4130be28bffc3f2ca89a91629c98f",
-    "apps/server/src/mockforce/pubsub-grpc.ts": "4377250a98c07c3df81eda6520b3373221bcf21d7dcd5b2823307cd1c8e3a5e4",
-    "apps/server/src/mockforce/router.ts": "6040d4683f8ead65290763d4288eab0a2cbcbe7641e24abdc6f680a562ad5f86",
-    "apps/server/src/mockforce/types.ts": "310f25bd47682961cd3ec8dd497eeb5e915902e58cb7afa941c2b956adc46127"
+    "apps/server/src/http.ts": "79ed1e2ff5ebb8fbb6274391fe216e5f5e6a1c0d451bfe128a1b942e8f78f3bd",
+    "apps/server/src/mockforce/admin-router.ts": "776c3f49be951674eb6040566a17b27742d98c1015b1c326e3ecc5b783e0019f",
+    "apps/server/src/mockforce/avro.ts": "9eee7405dad444ff014dd3489bf48ff2881f8f16f86cb4e3e04c0d55f13bc8a7",
+    "apps/server/src/mockforce/cdc.ts": "bac7ab8d3e260c6554713827359d9c0aacfe48f16d5e481e96051e1d7ad4844b",
+    "apps/server/src/mockforce/defaults.ts": "0ae8441744b5a7295ec1b86108e2ea258ea817b35f235355abada8040b6e2727",
+    "apps/server/src/mockforce/event-bus.ts": "a59b66f5d379a6ca7297a358ffbb63650305121d7b7a1e6ba85035bfa60c6816",
+    "apps/server/src/mockforce/http-util.ts": "e2f5d5edfb62118d994f025065241ad454a97069ae77d4c34ed563d6de37411c",
+    "apps/server/src/mockforce/ids.ts": "1a98c03227eff12ce2a0f071a6fdfed3d3fbe9f79b65f05e707b019c05a2b882",
+    "apps/server/src/mockforce/postgres-store.ts": "ca375cee097a0d6684326b0ba3761188ec68910718a8302672e1ce2d27c2277d",
+    "apps/server/src/mockforce/pubsub-grpc.ts": "79668f28afc6a549656c77ea25de87587810d67b2b5a17e6bccb488922d9d6e7",
+    "apps/server/src/mockforce/router.ts": "56a1b940bb7d19cccc248228af85ab976f1503602574176309f0c74525aab8ea",
+    "apps/server/src/mockforce/types.ts": "976c3b9b2ceb2b517ffa45e5088db5fa8f531c90c18c8be4c0210458846c905c"
   },
-  "claim": "98946d5890285be93daf87d3b519471bf60f8e9027e05bb593161862a11c3d48"
+  "claim": "08f0e63c15d2c310326c0b40059c207e17780cc415245ce46cad25941e517b27"
 }

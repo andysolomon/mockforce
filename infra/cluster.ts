@@ -9,10 +9,11 @@ import { type KubeconfigIo, resolveProdKubeConfig } from './prod-cluster.ts'
 
 /**
  * `live` (every stage other than `prod` and `eks`) is a kind cluster on this machine,
- * one per app, registry included. Two host ports are bound to loopback: the
- * app's NodePort and the NGINX Gateway Fabric data plane's pinned node port
- * (`scripts/install-nginx-gateway.sh live`). The public path is the tunnel,
- * when one is configured.
+ * one per app, registry included. Host ports bound to loopback
+ * (`kindPortMappings`): the app's HTTP NodePort, the NGINX Gateway Fabric data
+ * plane's pinned node port (`scripts/install-nginx-gateway.sh live`), the
+ * Pub/Sub gRPC NodePort, and, with `garage: true`, the Garage S3 NodePort. The
+ * public path is the tunnel, when one is configured.
  *
  * `prod` does not create a cluster. It describes the kube context of one
  * shared kind cluster (default `kind-prod`) and a registry that cluster can
@@ -38,24 +39,51 @@ export const provideCluster = (config: AppConfig) =>
       nodes: [
         {
           role: 'control-plane',
-          extraPortMappings: [
-            {
-              containerPort: config.nodePort,
-              hostPort: config.hostPort,
-              listenAddress: '127.0.0.1',
-              protocol: 'TCP',
-            },
-            {
-              containerPort: config.gatewayNodePort,
-              hostPort: config.gatewayHostPort,
-              listenAddress: '127.0.0.1',
-              protocol: 'TCP',
-            },
-          ],
+          extraPortMappings: kindPortMappings(config),
         },
       ],
     })
   })
+
+export interface KindPortMapping {
+  readonly containerPort: number
+  readonly hostPort: number
+  readonly listenAddress: '127.0.0.1'
+  readonly protocol: 'TCP'
+}
+
+/**
+ * The control-plane node's `extraPortMappings` on stage `live`. Every host
+ * port listens on loopback only. kind applies these when it creates the
+ * cluster; a change needs `pnpm infra:down && pnpm infra:up`.
+ */
+export function kindPortMappings(
+  config: Pick<
+    AppConfig,
+    | 'nodePort'
+    | 'hostPort'
+    | 'gatewayNodePort'
+    | 'gatewayHostPort'
+    | 'grpcNodePort'
+    | 'grpcHostPort'
+    | 'garage'
+    | 's3NodePort'
+    | 's3HostPort'
+  >,
+): KindPortMapping[] {
+  const loopback = (containerPort: number, hostPort: number): KindPortMapping => ({
+    containerPort,
+    hostPort,
+    listenAddress: '127.0.0.1',
+    protocol: 'TCP',
+  })
+  return [
+    loopback(config.nodePort, config.hostPort),
+    loopback(config.gatewayNodePort, config.gatewayHostPort),
+    loopback(config.grpcNodePort, config.grpcHostPort),
+    ...(config.garage ? [loopback(config.s3NodePort, config.s3HostPort)] : []),
+  ]
+}
 
 const kubeconfigIo: KubeconfigIo = {
   home: homedir(),

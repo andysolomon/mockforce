@@ -15,15 +15,27 @@
  * `live` the data plane's listener port 80 is pinned to `gatewayNodePort`,
  * which kind maps to http://127.0.0.1:<gatewayHostPort>.
  *
+ * gRPC and S3 host access (stage `live`): the Pub/Sub API gRPC port (7443 in
+ * the pod) is a NodePort on `grpcNodePort`, which kind maps to
+ * 127.0.0.1:<grpcHostPort>. With `garage: true` the Garage S3 API (3900 in
+ * the pod) is a NodePort on `s3NodePort`, mapped to 127.0.0.1:<s3HostPort>.
+ * kind binds host ports when it creates the cluster, so changing these needs
+ * `pnpm infra:down && pnpm infra:up`.
+ *
  * `postgres`: when true, the stack applies one CloudNativePG `Cluster`
- * (infra/postgres.ts) in the app namespace. Install the operator on that
- * stage's cluster first with `scripts/install-cnpg.sh live|prod`.
+ * (infra/postgres.ts) in the app namespace. On `live`, `pnpm infra:up`
+ * installs the operator (`scripts/install-cnpg.sh live`) between its two
+ * deploys, and the first deploy on a fresh cluster skips the Cluster (and the
+ * DB env) until the operator's CRD exists. On `prod` and `eks` the operator
+ * has to be installed first; the deploy stops with a message if it is not.
  *
  * `database`: when true, the serving container gets DB_HOST, DB_PORT and
  * DB_NAME, and DB_USER and DB_PASSWORD from the operator's Secret
  * `postgres-app` (infra/workload.ts). It needs `postgres: true`, because that
- * Cluster is what creates the Secret and Service `postgres-rw`. The server
- * only receives the settings; nothing connects yet.
+ * Cluster is what creates the Secret and Service `postgres-rw`. Mockforce
+ * then runs on its PostgresStore, so orgs, records, jobs and events survive
+ * pod restarts. Both default to true; set both to false for a memory-only
+ * cluster that needs no operator.
  *
  * `deploy` (every stage):
  *   "alchemy" — the stack applies everything, as it always has
@@ -51,6 +63,12 @@ export interface AppConfig {
   readonly gatewayClassName: string
   readonly gatewayHostPort: number
   readonly gatewayNodePort: number
+  /** Loopback port for the Pub/Sub API gRPC server on stage `live`. */
+  readonly grpcHostPort: number
+  readonly grpcNodePort: number
+  /** Loopback port for the Garage S3 API on stage `live` (with `garage: true`). */
+  readonly s3HostPort: number
+  readonly s3NodePort: number
   readonly replicas: number
   readonly strategy: RolloutStrategy
   readonly publish: PublishMode
@@ -77,11 +95,15 @@ export const appConfig = {
   gatewayClassName: 'nginx',
   gatewayHostPort: 4300,
   gatewayNodePort: 30300,
+  grpcHostPort: 4221,
+  grpcNodePort: 30221,
+  s3HostPort: 4222,
+  s3NodePort: 30222,
   replicas: 1,
   strategy: 'Recreate',
   publish: 'none',
-  postgres: false,
-  database: false,
+  postgres: true,
+  database: true,
   garage: true,
   deploy: 'alchemy',
   env: {
@@ -114,6 +136,8 @@ export function validateAppConfig(config: AppConfig): void {
     ['hostPort', config.hostPort],
     ['registryPort', config.registryPort],
     ['gatewayHostPort', config.gatewayHostPort],
+    ['grpcHostPort', config.grpcHostPort],
+    ['s3HostPort', config.s3HostPort],
   ] as const) {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new Error(`${label} is out of range: ${port}`)
@@ -122,6 +146,8 @@ export function validateAppConfig(config: AppConfig): void {
   for (const [label, port] of [
     ['nodePort', config.nodePort],
     ['gatewayNodePort', config.gatewayNodePort],
+    ['grpcNodePort', config.grpcNodePort],
+    ['s3NodePort', config.s3NodePort],
   ] as const) {
     if (!Number.isInteger(port) || port < 30000 || port > 32767) {
       throw new Error(`${label} must be 30000-32767, got ${port}`)
@@ -132,6 +158,14 @@ export function validateAppConfig(config: AppConfig): void {
   }
   if (config.nodePort === config.gatewayNodePort) {
     throw new Error('nodePort and gatewayNodePort must differ')
+  }
+  const hostPorts = [config.hostPort, config.registryPort, config.gatewayHostPort, config.grpcHostPort, config.s3HostPort]
+  if (new Set(hostPorts).size !== hostPorts.length) {
+    throw new Error('hostPort, registryPort, gatewayHostPort, grpcHostPort, and s3HostPort must differ')
+  }
+  const nodePorts = [config.nodePort, config.gatewayNodePort, config.grpcNodePort, config.s3NodePort]
+  if (new Set(nodePorts).size !== nodePorts.length) {
+    throw new Error('nodePort, gatewayNodePort, grpcNodePort, and s3NodePort must differ')
   }
   if (config.replicas < 1) throw new Error('replicas must be at least 1')
   if (typeof config.postgres !== 'boolean') {

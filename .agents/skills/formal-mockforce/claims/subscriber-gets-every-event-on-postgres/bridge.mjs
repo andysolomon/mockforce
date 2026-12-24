@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Drives the real Subscribe handler, emitCdcEvent, event bus, reset route and PostgresStore, on a real
 // Postgres, along every walk of PostgresDelivery.tla. Each store call the model splits is held at its
-// call: the walk says when its query runs and when its reply reaches the caller. After each step the
-// bridge compares what the stream wrote, the rows in mockforce_events and the calls in flight.
+// call: the walk says when its query runs and when its reply reaches the caller. A trigger holds each
+// INSERT open after it took its replay id, until the walk commits it. After each step the bridge
+// compares what the stream wrote, the committed rows in mockforce_events, which INSERTs are open or
+// wait for the org's lock, and the calls in flight.
 // The walks are shared among a few worker processes; each makes its own database on the DB_* server
 // and drops it at the end.
 import assert from 'node:assert/strict';
@@ -23,7 +25,7 @@ const pg = need('pg');
 const { PostgresStore } = await load('src/mockforce/postgres-store.ts');
 const { MockforceEventBus } = await load('src/mockforce/event-bus.ts');
 const { createPubSubGrpcServer } = await load('src/mockforce/pubsub-grpc.ts');
-const { emitCdcEvent } = await load('src/mockforce/bulk.ts');
+const { emitCdcEvent } = await load('src/mockforce/cdc.ts');
 const { encodeReplayId, decodeReplayId } = await load('src/mockforce/avro.ts');
 const { createServer } = await load('src/http.ts');
 
@@ -31,6 +33,7 @@ const constants = Object.fromEntries(JSON.parse(readFileSync(join(process.env.CL
   .map((line) => line.split(' = ')).map(([k, v]) => [k.trim(), v.trim()]));
 const Batch = Number(constants.Batch);
 const After = Number(constants.After);
+const MaxEvents = Number(constants.MaxEvents);
 const TOPIC = '/data/AccountChangeEvent';
 const PRESET = { LATEST: 0, EARLIEST: 1, CUSTOM: 2 };
 
@@ -66,23 +69,31 @@ const real = new PostgresStore({ ...settings, name: dbName });
 await real.init();
 const sql = new pg.Client({ ...settings, database: dbName });
 await sql.connect();
+// An INSERT of event e waits here, before it commits, while we hold the advisory lock (HOLD, e).
+const HOLD = 7;
+await sql.query(`CREATE FUNCTION formal_hold() RETURNS trigger LANGUAGE plpgsql AS
+  $$ BEGIN PERFORM pg_advisory_xact_lock(${HOLD}, substr(NEW.record_ids ->> 0, 3)::int); RETURN NEW; END $$`);
+await sql.query('CREATE TRIGGER formal_hold AFTER INSERT ON mockforce_events FOR EACH ROW EXECUTE FUNCTION formal_hold()');
+/** The locks that connections to our database wait for. */
+const waits = async () => (await sql.query(`SELECT l.locktype, l.classid::int AS class, l.objid::int AS obj
+  FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE NOT l.granted AND a.datname = current_database()`)).rows;
 
 // Everything but the held calls finishes in microtasks and loopback requests.
 const settle = async () => { for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r)); };
 async function until(test, what) {
-  for (let i = 0; i < 2000; i++) { if (test()) return; await new Promise((r) => setTimeout(r, 1)); }
+  for (let i = 0; i < 2000; i++) { if (await test()) return; await new Promise((r) => setTimeout(r, 1)); }
   throw new Error(`timed out waiting for ${what}`);
 }
 const nameOf = (recordId) => Number(String(recordId).replace(/^ev/, ''));
 
-let w;
+let w = { bus: new MockforceEventBus() }; // createServer looks at the bus; boot() replaces it
 // appendEvent and listEvents are held; every other call goes straight to the real PostgresStore.
 const store = new Proxy(real, {
   get(target, key) {
     if (key === 'appendEvent') return (ev) => {
       const e = nameOf(ev.recordIds[0]);
       const query = target.appendEvent(ev); // the INSERT is sent now
-      return new Promise((reply) => w.appends.set(e, { query, reply }));
+      return new Promise((reply) => w.inserts.set(e, { query, reply }));
     };
     if (key === 'listEvents') return (org, opts) => new Promise((reply) => w.lists.push({ org, opts, reply }));
     const v = target[key];
@@ -97,14 +108,29 @@ const base = `http://127.0.0.1:${http.address().port}`;
 
 async function boot() {
   await sql.query('TRUNCATE mockforce_events RESTART IDENTITY');
+  await sql.query('SELECT pg_advisory_lock($1, e) FROM generate_series(1, $2::int) AS e', [HOLD, MaxEvents]);
   const metadata = new grpc.Metadata();
   metadata.set('accesstoken', 'mf_hub_bridge');
   const call = Object.assign(new EventEmitter(), { metadata, end: () => {} });
   const writes = [];
   call.write = (msg) => writes.push(msg);
-  call.destroy = (err) => writes.push({ destroyed: String(err) });
-  w = { bus: new MockforceEventBus(), call, writes, appends: new Map(), lists: [], producers: new Map(), stored: new Map() };
+  call.on('error', (err) => writes.push({ failed: String(err) }));
+  w = { bus: new MockforceEventBus(), call, writes, inserts: new Map(), open: [], appends: new Map(), lists: [], producers: new Map(), stored: new Map() };
   subscribe(call);
+}
+
+/** Every INSERT in flight comes to rest: open, held by our trigger, or waiting for another lock. */
+async function insertsRest() {
+  let held;
+  await until(async () => { held = await waits(); return held.length === w.inserts.size; }, 'the INSERTs in flight');
+  w.open = held.filter((l) => l.locktype === 'advisory' && l.class === HOLD).map((l) => l.obj).sort();
+}
+async function commit(e) {
+  const { query, reply } = w.inserts.get(e);
+  await sql.query('SELECT pg_advisory_unlock($1, $2)', [HOLD, e]);
+  const stored = await query;
+  w.inserts.delete(e);
+  return { stored, reply };
 }
 
 /** The code's state, in the model's form. */
@@ -113,9 +139,11 @@ async function observe() {
   const list = w.lists[0];
   return {
     log: rows.map((e) => [nameOf(e.recordIds[0]), e.replayId]),
+    open: w.open,
+    waiting: [...w.inserts.keys()].filter((e) => !w.open.includes(e)),
     unpublished: [...w.appends.keys()].sort(),
     read: list === undefined ? 'none in flight' : list.rows === undefined ? 'sent' : list.rows.map((e) => [nameOf(e.recordIds[0]), e.replayId]),
-    writes: w.writes.map((m) => (m.destroyed ? m : {
+    writes: w.writes.map((m) => (m.failed ? m : {
       events: m.events.map((x) => [nameOf(x.event.id), decodeReplayId(x.replay_id)]),
       latest: decodeReplayId(m.latest_replay_id),
       pending: m.pending_num_requested,
@@ -126,6 +154,8 @@ const expected = (s) => {
   const named = (e) => [e, s.rid[e - 1]];
   return {
     log: s.log.map(named),
+    open: [...s.open.set].sort(),
+    waiting: s.waiting,
     unpublished: [...s.unpublished.set].sort(),
     read: s.read === 'sent' ? 'sent' : s.read === 'ran' ? s.rows.map(named) : 'none in flight',
     writes: s.writes.map((m) => ({ events: m.events.map(named), latest: m.latest, pending: m.pending })),
@@ -138,8 +168,15 @@ async function step(action, from, to) {
     case 'Insert': {
       const e = to.made;
       w.producers.set(e, emitCdcEvent(store, 'hub', 'Account', 'CREATE', `ev${e}`, { Name: `Account ${e}` }, w.bus));
-      await until(() => w.appends.has(e), `the INSERT of event ${e}`);
-      w.stored.set(e, await w.appends.get(e).query);
+      await insertsRest();
+      break;
+    }
+    case 'Commit': {
+      const e = to.unpublished.set.find((x) => !from.unpublished.set.includes(x));
+      const { stored, reply } = await commit(e);
+      w.stored.set(e, stored);
+      w.appends.set(e, { reply });
+      await insertsRest();
       break;
     }
     case 'Publish': {
@@ -185,8 +222,37 @@ async function step(action, from, to) {
   if (w.lists.length > 1) throw new Error(`the handler has ${w.lists.length} reads out at once`);
 }
 
+// The model resets the org only while no INSERT is open. On Postgres a reset sent earlier waits for it.
+async function resetWaits() {
+  await boot();
+  const producer = emitCdcEvent(store, 'hub', 'Account', 'CREATE', 'ev1', { Name: 'Account 1' }, w.bus);
+  await insertsRest();
+  let done = false;
+  const reset = fetch(`${base}/admin/orgs/hub/reset`, { method: 'POST' }).then((res) => res.text()).then(() => { done = true; });
+  await until(async () => done || (await waits()).length === 2, 'the reset to wait or finish');
+  const waited = !done;
+  const { stored, reply } = await commit(1);
+  reply(stored);
+  await Promise.all([producer, reset]);
+  const left = (await real.listEvents('hub', { topic: TOPIC })).length;
+  if (waited && left === 0) return [];
+  return [`a reset sent while an INSERT was open ${waited ? 'waited for it' : 'did not wait for it'} and left ${left} events\n  model: it waits, and leaves none`];
+}
+
+/** Lets go of everything a walk left in flight. */
+async function release() {
+  w.call.emit('cancelled');
+  await sql.query('SELECT pg_advisory_unlock_all()');
+  for (const [e, { query, reply }] of w.inserts) { w.stored.set(e, await query.catch(() => undefined)); w.appends.set(e, { reply }); }
+  for (const [e, { reply }] of w.appends) reply(w.stored.get(e));
+  for (const list of w.lists) list.reply([]);
+  await Promise.allSettled(w.producers.values());
+  await settle();
+}
+
 let compared = 0;
-const failures = [];
+const failures = worker === 0 ? await resetWaits() : [];
+if (worker === 0) { compared++; await release(); }
 const seen = new Set();
 let mine = 0;
 try {
@@ -209,11 +275,7 @@ try {
         }
       }
     } finally {
-      w.call.emit('cancelled');
-      for (const [e, held] of w.appends) held.reply(await held.query.catch(() => undefined) ?? w.stored.get(e));
-      for (const list of w.lists) list.reply([]);
-      await Promise.allSettled(w.producers.values());
-      await settle();
+      await release();
     }
     if (failures.length >= 2) break;
   }

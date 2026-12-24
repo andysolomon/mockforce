@@ -50,6 +50,7 @@ export const APP_OBJECTS = [
   'GarageConfig',
   'Garage',
   'GarageService',
+  'GarageNodePort',
 ] as const
 export type AppObject = (typeof APP_OBJECTS)[number]
 
@@ -83,6 +84,7 @@ export function plannedObjects(
     planned.add('GarageConfig')
     planned.add('Garage')
     planned.add('GarageService')
+    planned.add('GarageNodePort')
   }
 
   // The serving ServiceAccount is Alchemy's in both modes (infra/workload.ts).

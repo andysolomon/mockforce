@@ -12,6 +12,11 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 source "$root/scripts/app.env"
 
 echo "Local: http://127.0.0.1:${HOST_PORT}"
+echo "Inspector: http://127.0.0.1:${HOST_PORT}/_inspector"
+echo "Pub/Sub gRPC: 127.0.0.1:${GRPC_HOST_PORT}"
+if grep -q "^  garage: true" "$root/infra/app.config.ts"; then
+  echo "Garage S3: http://127.0.0.1:${S3_HOST_PORT} (region garage, path-style)"
+fi
 
 publish=$(sed -n "s/^  publish: '\\([^']*\\)'.*/\\1/p" "$root/infra/app.config.ts")
 if [ "$publish" != "quick" ]; then

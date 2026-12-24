@@ -3,10 +3,10 @@
 const delivered = (v) => v.writes.flatMap((w) => w.events);
 const due = (v) => v.owed.set.filter((e) => v.seen.set.includes(e) || v.log.includes(e));
 // Due, not received, not queued, and nothing in flight that could still bring it: it will never come.
-const dropped = (v) => v.read === 'none' && due(v).some((e) => !delivered(v).includes(e) && !v.backlog.includes(e) && !v.unpublished.set.includes(e));
+const dropped = (v) => v.read === 'none' && v.open.set.length === 0 && due(v).some((e) => !delivered(v).includes(e) && !v.backlog.includes(e) && !v.unpublished.set.includes(e));
 const twice = (v) => { const d = delivered(v); return new Set(d).size < d.length; };
 const backwards = (v) => { const d = delivered(v); return d.some((e, i) => d.some((f, j) => i < j && e !== f && v.rid[e - 1] >= v.rid[f - 1])); };
-const settled = (v) => v.phase === 'live' && v.read === 'none' && v.backlog.length === 0 && v.unpublished.set.length === 0;
+const settled = (v) => v.phase === 'live' && v.read === 'none' && v.open.set.length === 0 && v.backlog.length === 0 && v.unpublished.set.length === 0;
 
 const stream = (v) => {
   if (twice(v)) return 'Received an event twice';
@@ -25,14 +25,15 @@ const gets = (from, to) => {
 };
 
 const step = (action, from, to) => {
-  if (action === 'Insert') return 'a record is created';
+  if (action === 'Insert') return to.waiting.length > from.waiting.length ? 'a record is created, and its INSERT waits for the one before it' : 'a record is created';
+  if (action === 'Commit') return 'an INSERT commits';
   if (action === 'Listen') return to.preset === 'LATEST' ? 'you subscribe with LATEST' : 'you subscribe with EARLIEST or CUSTOM';
   if (action === 'Read') return from.phase === 'marking' ? 'Postgres finds the newest replay id' : 'Postgres runs a read';
   if (action === 'Reset') return 'the org is reset';
   const how = gets(from, to);
   if (how) return `${{ Publish: 'a reply comes back', ReadReply: 'a read comes back', Ask: 'you ask for an event' }[action]}${how}`;
-  if (action === 'Publish') return from.phase === 'live' ? 'a reply comes back and rings the bell' : 'a reply comes back before the bell is on';
-  if (action === 'ReadReply') return from.phase === 'marking' ? 'the newest replay id comes back' : settled(to) ? 'the last read comes back, and nothing is left to send' : 'a read comes back';
+  if (action === 'Publish') return from.phase === 'idle' ? 'a reply comes back before the bell is on' : 'a reply comes back and rings the bell';
+  if (action === 'ReadReply') return from.phase === 'marking' ? (settled(to) ? 'the newest replay id comes back, and nothing is in flight' : 'the newest replay id comes back') : settled(to) ? 'the last read comes back, and nothing is left to send' : 'a read comes back';
   if (action === 'Ask') return `you ask for ${settled(to) ? 'the last queued event' : 'one more event'}`;
   return action;
 };

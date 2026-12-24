@@ -6,7 +6,9 @@
 // nodePort defaults to hostPort + 26000. registryPort defaults to
 // hostPort + 820 (4200 -> 5020). The NGINX Gateway Fabric pair defaults to
 // gatewayHostPort = hostPort + 80 and gatewayNodePort = hostPort + 26080
-// (4200 -> 4280 and 30280). Then run `pnpm install` so the lockfile matches
+// (4200 -> 4280 and 30280). The Pub/Sub gRPC and Garage S3 host ports default
+// to hostPort + 1 and hostPort + 2, with node ports nodePort + 1 and + 2
+// (4220 -> 4221/30221 and 4222/30222). Then run `pnpm install` so the lockfile matches
 // the renamed packages, and `pnpm argocd:render` so infra/argocd/ names the app.
 
 import { readFileSync, writeFileSync } from 'node:fs'
@@ -26,6 +28,10 @@ const gatewayNodePort =
   args['gateway-node-port'] === undefined
     ? hostPort + 26_080
     : number(args['gateway-node-port'], 'gateway-node-port')
+const grpcHostPort = args['grpc-host-port'] === undefined ? hostPort + 1 : number(args['grpc-host-port'], 'grpc-host-port')
+const grpcNodePort = args['grpc-node-port'] === undefined ? nodePort + 1 : number(args['grpc-node-port'], 'grpc-node-port')
+const s3HostPort = args['s3-host-port'] === undefined ? hostPort + 2 : number(args['s3-host-port'], 's3-host-port')
+const s3NodePort = args['s3-node-port'] === undefined ? nodePort + 2 : number(args['s3-node-port'], 's3-node-port')
 const tailscalePort =
   args['tailscale-port'] === undefined ? 8443 : number(args['tailscale-port'], 'tailscale-port')
 
@@ -37,16 +43,25 @@ if (nodePort < 30000 || nodePort > 32767) fail('node-port must be 30000-32767')
 if (registryPort < 1024 || registryPort > 65535) fail('registry-port must be 1024-65535')
 if (gatewayHostPort < 1024 || gatewayHostPort > 65535) fail('gateway-host-port must be 1024-65535')
 if (gatewayNodePort < 30000 || gatewayNodePort > 32767) fail('gateway-node-port must be 30000-32767')
+for (const [label, port] of [['grpc-host-port', grpcHostPort], ['s3-host-port', s3HostPort]]) {
+  if (port < 1024 || port > 65535) fail(`${label} must be 1024-65535`)
+}
+for (const [label, port] of [['grpc-node-port', grpcNodePort], ['s3-node-port', s3NodePort]]) {
+  if (port < 30000 || port > 32767) fail(`${label} must be 30000-32767`)
+}
 if (tailscalePort === 443) fail('tailscale port 443 is reserved for T3 Code')
-if (new Set([hostPort, nodePort, registryPort, gatewayHostPort, gatewayNodePort]).size !== 5) {
-  fail('host, node, registry, gateway host, and gateway node ports must differ')
+const allPorts = [hostPort, nodePort, registryPort, gatewayHostPort, gatewayNodePort, grpcHostPort, grpcNodePort, s3HostPort, s3NodePort]
+if (new Set(allPorts).size !== allPorts.length) {
+  fail('host, node, registry, gateway, gRPC, and S3 ports must all differ')
 }
 
 const configPath = resolve(root, 'infra/app.config.ts')
 const config = readFileSync(configPath, 'utf8')
 const currentName = match(config, /name: '([^']+)'/, 'app name')
 const currentStack = match(config, /stackName: '([^']+)'/, 'stack name')
-const currentHost = match(config, /hostPort: (\d+)/, 'hostPort')
+const currentHost = match(config, /\bhostPort: (\d+)/, 'hostPort')
+const currentGrpcHost = match(config, /grpcHostPort: (\d+)/, 'grpcHostPort')
+const currentS3Host = match(config, /s3HostPort: (\d+)/, 's3HostPort')
 const stackName = pascal(name)
 
 const nameFiles = [
@@ -76,6 +91,10 @@ stamped = replaceField(stamped, 'nodePort', nodePort)
 stamped = replaceField(stamped, 'registryPort', registryPort)
 stamped = replaceField(stamped, 'gatewayHostPort', gatewayHostPort)
 stamped = replaceField(stamped, 'gatewayNodePort', gatewayNodePort)
+stamped = replaceField(stamped, 'grpcHostPort', grpcHostPort)
+stamped = replaceField(stamped, 'grpcNodePort', grpcNodePort)
+stamped = replaceField(stamped, 's3HostPort', s3HostPort)
+stamped = replaceField(stamped, 's3NodePort', s3NodePort)
 writeFileSync(configPath, stamped)
 
 const envPath = resolve(root, 'scripts/app.env')
@@ -83,6 +102,8 @@ let env = readFileSync(envPath, 'utf8')
 env = env.replace(/^HOST_PORT=\d+$/m, `HOST_PORT=${hostPort}`)
 env = env.replace(/^NODE_PORT=\d+$/m, `NODE_PORT=${nodePort}`)
 env = env.replace(/^REGISTRY_PORT=\d+$/m, `REGISTRY_PORT=${registryPort}`)
+env = env.replace(/^GRPC_HOST_PORT=\d+$/m, `GRPC_HOST_PORT=${grpcHostPort}`)
+env = env.replace(/^S3_HOST_PORT=\d+$/m, `S3_HOST_PORT=${s3HostPort}`)
 env = env.replace(/^KUBE_CONTEXT=.*$/m, `KUBE_CONTEXT=kind-${name}`)
 env = env.replace(/^NAMESPACE=.*$/m, `NAMESPACE=${name}`)
 env = env.replace(/^TUNNEL_NAME=.*$/m, `TUNNEL_NAME=${name}-tunnel`)
@@ -94,6 +115,14 @@ writeFileSync(
   readmePath,
   readFileSync(readmePath, 'utf8')
     .replaceAll(`http://127.0.0.1:${currentHost}`, `http://127.0.0.1:${hostPort}`)
+    .replace(
+      new RegExp(`127\\.0\\.0\\.1:${currentGrpcHost}\` \\(node port \\d+\\)`, 'g'),
+      `127.0.0.1:${grpcHostPort}\` (node port ${grpcNodePort})`,
+    )
+    .replace(
+      new RegExp(`http://127\\.0\\.0\\.1:${currentS3Host} \\(node port \\d+\\)`, 'g'),
+      `http://127.0.0.1:${s3HostPort} (node port ${s3NodePort})`,
+    )
     .replace(
       /http:\/\/127\.0\.0\.1:\d+ \(node port \d+, registry \d+\)/g,
       `http://127.0.0.1:${hostPort} (node port ${nodePort}, registry ${registryPort})`,
@@ -108,8 +137,8 @@ const portsPath = resolve(root, 'PORTS.md')
 writeFileSync(
   portsPath,
   readFileSync(portsPath, 'utf8').replace(
-    /\| ([^|]+) \(this template\) \| \d+ \| \d+ \| \d+ \| \d+ \| \d+ \| \d+ \|/,
-    `| $1 (this template) | ${hostPort} | ${nodePort} | ${registryPort} | ${gatewayHostPort} | ${gatewayNodePort} | ${tailscalePort} |`,
+    /\| ([^|]+) \(this template\) \| \d+ \| \d+ \| \d+ \| \d+ \| \d+ \| \d+ \| \d+ \| \d+ \| \d+ \| \d+ \|/,
+    `| $1 (this template) | ${hostPort} | ${nodePort} | ${registryPort} | ${gatewayHostPort} | ${gatewayNodePort} | ${grpcHostPort} | ${grpcNodePort} | ${s3HostPort} | ${s3NodePort} | ${tailscalePort} |`,
   ),
 )
 
@@ -119,6 +148,8 @@ console.log(`  local     http://127.0.0.1:${hostPort}`)
 console.log(`  nodePort  ${nodePort}`)
 console.log(`  registry  ${registryPort}`)
 console.log(`  gateway   http://127.0.0.1:${gatewayHostPort} (node port ${gatewayNodePort})`)
+console.log(`  grpc      127.0.0.1:${grpcHostPort} (node port ${grpcNodePort})`)
+console.log(`  s3        http://127.0.0.1:${s3HostPort} (node port ${s3NodePort})`)
 console.log(`  tailscale ${tailscalePort}`)
 console.log('Run pnpm install so the lockfile matches the renamed packages,')
 console.log('then pnpm argocd:render to rewrite infra/argocd/ for the new name.')

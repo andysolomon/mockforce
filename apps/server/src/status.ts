@@ -67,6 +67,14 @@ export function statusHtml(report: StatusReport): string {
     dl { display: grid; grid-template-columns: 8rem 1fr; gap: 0.4rem 1rem; margin: 2rem 0; }
     dt { color: #6d675e; }
     a { color: inherit; }
+    a.button {
+      display: inline-block;
+      padding: 0.4rem 0.9rem;
+      border: 1px solid currentColor;
+      border-radius: 6px;
+      text-decoration: none;
+      font-weight: 600;
+    }
   </style>
 </head>
 <body>
@@ -81,7 +89,8 @@ export function statusHtml(report: StatusReport): string {
       <dt>PID</dt><dd>${report.pid}</dd>
       <dt>Uptime</dt><dd>${report.uptimeSeconds}s</dd>
     </dl>
-    <p><a href="/healthz">/healthz</a> · <a href="/readyz">/readyz</a> · <a href="/admin/orgs">/admin/orgs</a> · <a href="/orgs/hub/services/data/">/orgs/hub/services/data/</a></p>
+    <p><a class="button" href="/_inspector">Open the Inspector</a></p>
+    <p><a href="/healthz">/healthz</a> · <a href="/readyz">/readyz</a> · <a href="/metrics">/metrics</a> · <a href="/admin/orgs">/admin/orgs</a> · <a href="/orgs/hub/services/data/">/orgs/hub/services/data/</a></p>
   </main>
 </body>
 </html>

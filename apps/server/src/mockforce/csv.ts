@@ -1,13 +1,14 @@
-import type { BulkLineEnding } from './types.ts'
+import type { BulkColumnDelimiter, BulkLineEnding } from './types.ts'
 
 export interface ParsedCsv {
   readonly headers: readonly string[]
   readonly rows: readonly Record<string, string>[]
 }
 
-export function delimiterChar(
-  delimiter: 'COMMA' | 'TAB' | 'SEMICOLON' | 'PIPE' | 'CARET' | 'BACKQUOTE' = 'COMMA',
-): string {
+/** Bulk API 2.0 `columnDelimiter` names. */
+export const BULK_COLUMN_DELIMITERS: readonly BulkColumnDelimiter[] = ['COMMA', 'TAB', 'SEMICOLON', 'PIPE', 'CARET', 'BACKQUOTE']
+
+export function delimiterChar(delimiter: BulkColumnDelimiter = 'COMMA'): string {
   switch (delimiter) {
     case 'COMMA':
       return ','
@@ -24,17 +25,33 @@ export function delimiterChar(
   }
 }
 
+export function lineEndingChars(lineEnding: BulkLineEnding = 'LF'): string {
+  return lineEnding === 'CRLF' ? '\r\n' : '\n'
+}
+
 /**
- * RFC 4180 CSV parser supporting quoted values, escaped double-quotes (`""`),
- * embedded newlines, CRLF/LF line endings, and UTF-8 BOM stripping.
+ * Parses CSV into a matrix of cells. RFC 4180: quoted values, escaped quotes
+ * (`""`), delimiters and newlines inside quotes, CRLF / LF / CR line endings
+ * and a leading UTF-8 BOM. Blank lines (outside quotes) are skipped, so a
+ * trailing newline never produces an empty row.
  */
-export function parseCsv(input: string, delimiter = ','): ParsedCsv {
-  const clean = input.startsWith('\uFEFF') ? input.slice(1) : input
+export function parseCsvMatrix(input: string, delimiter = ','): string[][] {
+  const clean = input.startsWith('﻿') ? input.slice(1) : input
   const matrix: string[][] = []
   let row: string[] = []
   let field = ''
   let inQuotes = false
+  let rowHadQuotes = false
   let i = 0
+
+  const endRow = () => {
+    row.push(field)
+    // A line with a single unquoted empty cell is a blank line, not a record.
+    if (!(row.length === 1 && row[0] === '' && !rowHadQuotes)) matrix.push(row)
+    row = []
+    field = ''
+    rowHadQuotes = false
+  }
 
   while (i < clean.length) {
     const ch = clean[i]!
@@ -56,6 +73,7 @@ export function parseCsv(input: string, delimiter = ','): ParsedCsv {
 
     if (ch === '"' && field.length === 0) {
       inQuotes = true
+      rowHadQuotes = true
       i += 1
       continue
     }
@@ -66,18 +84,12 @@ export function parseCsv(input: string, delimiter = ','): ParsedCsv {
       continue
     }
     if (ch === '\r' && clean[i + 1] === '\n') {
-      row.push(field)
-      matrix.push(row)
-      row = []
-      field = ''
+      endRow()
       i += 2
       continue
     }
     if (ch === '\n' || ch === '\r') {
-      row.push(field)
-      matrix.push(row)
-      row = []
-      field = ''
+      endRow()
       i += 1
       continue
     }
@@ -85,21 +97,13 @@ export function parseCsv(input: string, delimiter = ','): ParsedCsv {
     i += 1
   }
 
-  if (field.length > 0 || row.length > 0) {
-    row.push(field)
-    matrix.push(row)
-  }
+  if (field.length > 0 || row.length > 0 || rowHadQuotes) endRow()
+  return matrix
+}
 
-  // Drop trailing blank lines (common in Bulk API 2.0 CSV uploads).
-  while (matrix.length > 0) {
-    const last = matrix[matrix.length - 1]
-    if (last !== undefined && last.length === 1 && last[0] === '') {
-      matrix.pop()
-    } else {
-      break
-    }
-  }
-
+/** Parses CSV with a header row into `{ headers, rows }` keyed by (trimmed) header. */
+export function parseCsv(input: string, delimiter = ','): ParsedCsv {
+  const matrix = parseCsvMatrix(input, delimiter)
   if (matrix.length === 0) {
     return { headers: [], rows: [] }
   }
@@ -121,7 +125,8 @@ export function parseCsv(input: string, delimiter = ','): ParsedCsv {
 }
 
 /**
- * Serializes rows to Bulk API 2.0 style CSV (double-quoted headers and cells).
+ * Serializes rows to Bulk API 2.0 style CSV (double-quoted headers and cells),
+ * ending with a line terminator.
  */
 export function serializeCsv(
   headers: readonly string[],
@@ -129,7 +134,7 @@ export function serializeCsv(
   options?: { readonly lineEnding?: BulkLineEnding; readonly delimiter?: string },
 ): string {
   const sep = options?.delimiter ?? ','
-  const eol = options?.lineEnding === 'CRLF' ? '\r\n' : '\n'
+  const eol = lineEndingChars(options?.lineEnding)
   const lines: string[] = [headers.map((h) => quoteCsvCell(h)).join(sep)]
   for (const row of rows) {
     lines.push(headers.map((h) => quoteCsvCell(formatCsvValue(row[h]))).join(sep))

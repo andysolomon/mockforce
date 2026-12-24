@@ -65,13 +65,13 @@ describe('appConfig gateway fields', () => {
 })
 
 describe('appConfig postgres field', () => {
-  it('defaults to false, so no Cluster is applied without the operator', () => {
-    assert.equal(appConfig.postgres, false)
+  it('defaults to true: Mockforce keeps its state in the CNPG Cluster', () => {
+    assert.equal(appConfig.postgres, true)
   })
 
   it('accepts true and false', () => {
     for (const postgres of [true, false]) {
-      assert.doesNotThrow(() => validateAppConfig(fixture({ postgres })))
+      assert.doesNotThrow(() => validateAppConfig(fixture({ postgres, database: postgres })))
     }
   })
 
@@ -107,8 +107,8 @@ describe('appConfig deploy field', () => {
 })
 
 describe('appConfig database field', () => {
-  it('defaults to false, so the app reads no Secret without the operator', () => {
-    assert.equal(appConfig.database, false)
+  it('defaults to true, so the app runs on the PostgresStore', () => {
+    assert.equal(appConfig.database, true)
   })
 
   it('accepts true alongside postgres: true, and false either way', () => {

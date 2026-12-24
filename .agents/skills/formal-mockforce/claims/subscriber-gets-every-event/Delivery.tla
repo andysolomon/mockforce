@@ -2,12 +2,12 @@
 \* One Pub/Sub Subscribe stream on one topic of one org, records created through REST
 \* (each emits a change event on the topic), and the admin reset, all on MemoryStore.
 \* Events are named 1, 2, 3 in the order they are written; rid[e] is the replay id the
-\* store gave event e.
+\* store gave event e. The stream is EventStream in pubsub-grpc.ts.
 \*
 \* MemoryStore answers every call without I/O, so the awaits in a request's chain return
 \* before Node takes the next socket event: a write appends, rings the stream's bell and the
-\* stream reads the new rows, in one step; the first FetchRequest finds where to start, turns
-\* the bell on and reads the history, in one step.
+\* stream reads the new rows, in one step; the first FetchRequest turns the bell on, finds where
+\* to start and reads the history, in one step.
 EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS MaxEvents, MaxResets, Batch, MaxAsks, After, Presets
 
@@ -26,10 +26,10 @@ VARIABLES
   preset,    \* the replay preset of the first FetchRequest, "none" before it
   late,      \* events written after the stream went live
   history,   \* the events store.listEvents read for the stream's history
-  lastQueued, \* the handler's lastQueuedReplayId
-  backlog,   \* the handler's backlog
-  lastSent,  \* the handler's lastSentReplayId
-  remaining, \* the handler's remainingRequested
+  lastQueued, \* the stream's lastQueuedReplayId
+  backlog,   \* the stream's backlog
+  lastSent,  \* the stream's lastSentReplayId
+  remaining, \* the stream's remaining
   asks,      \* FetchRequests sent after the first
   writes     \* every FetchResponse written to the stream: [events, latest, pending]
 
@@ -84,8 +84,8 @@ Reset ==
   /\ nextId' = nextId
   /\ UNCHANGED <<rid, made, live, preset, late, history, lastQueued, backlog, lastSent, remaining, asks, writes>>
 
-\* The first FetchRequest: the stream finds where to start (0, the CUSTOM replay id, or LATEST's
-\* newest row), turns the bell on, reads the rows after it, then flush().
+\* The first FetchRequest: the stream turns the bell on, finds where to start (0, the CUSTOM replay
+\* id, or LATEST's newest row), reads the rows after it, then flush(). For LATEST there are none.
 \* A client resumes (CUSTOM) only from a replay id it was given, so that event is in the store.
 Listen(p) ==
   /\ ~live
