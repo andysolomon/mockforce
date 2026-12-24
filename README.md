@@ -371,6 +371,10 @@ on one replica.
 - **CI image**: each default-branch push builds
   `ghcr.io/<owner>/mockforce:<sha>` for amd64 and arm64; `PROD_IMAGE` runs it
   on prod.
+- **Formal claims**: CI also checks that Pub/Sub subscribers get every event
+  once and in order, with TLA+ models run against the real code. The claims,
+  and what to do when one goes stale, are in
+  [formal-mockforce](.agents/skills/formal-mockforce/SKILL.md).
 
 `pnpm init:app -- --name my-app --host-port 4230` restamps the name and every
 port (host, node, registry, gateway, gRPC, S3) for a copy of this repo; see

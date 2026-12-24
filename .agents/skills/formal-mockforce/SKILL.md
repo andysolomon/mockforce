@@ -53,6 +53,11 @@ node $F verify subscriber-gets-every-event-on-postgres     # needs the DB_* vari
 
 A break's `find` text must be in the code once. When the code around it changes, write the break again so that it makes the same mistake.
 
+## In CI
+
+- `Formal claims are current` (`.github/workflows/ci.yml`) runs `check` on every pull request and on `main`. It fails when a claim is stale. To fix it, run `verify` here, then `sync` each stale claim, and commit its `sync.json`.
+- `Verify formal claims` (`.github/workflows/formal.yml`) runs `verify` on `main`, and on pull requests that change the server's code, its dependencies or a claim. It can also be started by hand from the Actions tab.
+
 ## Limits
 
 Both bridges run the server in one Node process and drive the Subscribe handler through a stream object they hold, not a gRPC socket. One stream, one topic, one org. The MemoryStore bridge creates Account records over REST. The Postgres bridge calls emitCdcEvent itself. It holds each `appendEvent` and `listEvents` call to choose when its query runs and when its reply returns, and a trigger in its own database holds each INSERT open until the walk commits it.
