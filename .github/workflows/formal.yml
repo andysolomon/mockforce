@@ -1,0 +1,67 @@
+name: Formal claims
+
+# The full check of the claims in .agents/skills/formal-mockforce: the models, the real code on a real
+# Postgres, and every listed break. ci.yml has the quick one, which runs on every pull request.
+on:
+  pull_request:
+    # The whole server, not only the files the claims cover: verify also fails when the code starts
+    # to load a file that no claim lists.
+    paths:
+      - .agents/skills/formal-mockforce/**
+      - .github/workflows/formal.yml
+      - apps/server/package.json
+      - apps/server/proto/**
+      - apps/server/src/**
+      - package.json
+      - pnpm-lock.yaml
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Verify formal claims
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      FORMAL: .agents/skills/formal-mockforce/scripts/formal.mjs
+      # A throwaway Postgres that only this job can reach.
+      DB_HOST: 127.0.0.1
+      DB_PORT: 55432
+      DB_NAME: postgres
+      DB_USER: postgres
+      DB_PASSWORD: formal
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # TLC and a Java runtime, each at a pinned version and SHA-256.
+      - run: node "$FORMAL" setup tla
+
+      # Not a service container: those can't take server flags. Without fsync the walks run much faster.
+      - name: Start Postgres
+        run: |
+          set -euo pipefail
+          docker run -d --name formal-pg -e POSTGRES_PASSWORD="$DB_PASSWORD" -p "$DB_HOST:$DB_PORT:5432" \
+            postgres:17-alpine -c fsync=off -c synchronous_commit=off
+          # -h: while the image sets itself up, its server answers on the socket only.
+          timeout 60 bash -c 'until docker exec formal-pg pg_isready -q -h 127.0.0.1 -U postgres; do sleep 1; done'
+
+      - run: node "$FORMAL" verify
