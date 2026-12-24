@@ -17,6 +17,7 @@ import {
   encodeReplayId,
   fieldNamesToBitmap,
 } from '../src/mockforce/avro.ts'
+import { shutdownCometd } from '../src/mockforce/cometd.ts'
 import { MockforceEventBus } from '../src/mockforce/event-bus.ts'
 import { generateSalesforceId } from '../src/mockforce/ids.ts'
 import { MemoryStore } from '../src/mockforce/memory-store.ts'
@@ -643,5 +644,131 @@ describe('CometD / Streaming API (Bayeux long-polling)', () => {
     assert.equal(pe?.data.schema, topic.schema_id)
 
     await bayeux(httpBase, [{ channel: '/meta/disconnect', clientId }])
+  })
+
+  const ACCOUNT_CHANNEL = '/data/AccountChangeEvent'
+
+  /** Handshakes and subscribes to Account change events after `replay` (-1 new events only, -2 all stored). */
+  async function subscribed(base: string, replay: number): Promise<string> {
+    const [hs] = await bayeux(base, [{ channel: '/meta/handshake', version: '1.0', supportedConnectionTypes: ['long-polling'] }])
+    const clientId: string = hs.clientId
+    cleanups.push(async () => {
+      await bayeux(base, [{ channel: '/meta/disconnect', clientId }])
+    })
+    const [sub] = await bayeux(base, [subscribeTo(clientId, replay)])
+    assert.equal(sub.successful, true)
+    return clientId
+  }
+
+  function subscribeTo(clientId: string, replay: number): unknown {
+    return { channel: '/meta/subscribe', clientId, subscription: ACCOUNT_CHANNEL, ext: { replay: { [ACCOUNT_CHANNEL]: replay } } }
+  }
+
+  /** One `/meta/connect`, held for up to `timeout` ms: the replay ids it brings. */
+  async function connect(base: string, clientId: string, timeout: number): Promise<number[]> {
+    const replies = await bayeux(base, [{ channel: '/meta/connect', clientId, connectionType: 'long-polling', advice: { timeout } }])
+    assert.equal(replies.at(-1).channel, '/meta/connect')
+    assert.equal(replies.at(-1).successful, true)
+    return replies.filter((m) => m.channel === ACCOUNT_CHANNEL).map((m) => m.data.event.replayId)
+  }
+
+  it('delivers both events in order when the earlier one is published last', async () => {
+    const { store, eventBus, httpBase } = await startStack()
+    const clientId = await subscribed(httpBase, -1)
+    const held = connect(httpBase, clientId, 2000)
+    await new Promise((r) => setTimeout(r, 100))
+
+    // On Postgres the reply to the first INSERT can come back after the reply to the second.
+    const [first, second] = await appendAccountEvents(store, 2)
+    eventBus.publish(second!)
+    const got = await held
+    eventBus.publish(first!)
+    got.push(...(await connect(httpBase, clientId, 100)))
+    assert.deepEqual(got, [first!.replayId, second!.replayId])
+  })
+
+  it('replay -2 delivers a history longer than one connect brings', async () => {
+    const { store, httpBase } = await startStack()
+    const stored = await appendAccountEvents(store, 2050)
+    const clientId = await subscribed(httpBase, -2)
+    const got: number[] = []
+    for (let batch = await connect(httpBase, clientId, 100); batch.length > 0; batch = await connect(httpBase, clientId, 100)) {
+      got.push(...batch)
+    }
+    assert.deepEqual(got, stored.map((e) => e.replayId))
+  })
+
+  it('keeps an event for the next connect when the client goes away before the reply', async () => {
+    const { store, eventBus, httpBase } = await startStack()
+    const clientId = await subscribed(httpBase, -1)
+
+    // The reply needs the topic's schema, so a slow lookup leaves time to hang up.
+    const getSchema = store.getSchema.bind(store)
+    let lookup: (() => void) | undefined
+    const lookingUp = new Promise<void>((r) => (lookup = r))
+    store.getSchema = async (...args) => {
+      lookup!()
+      await new Promise((r) => setTimeout(r, 200))
+      return getSchema(...args)
+    }
+    const hangUp = new AbortController()
+    const dropped = fetch(`${httpBase}/orgs/hub/cometd/68.0`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify([{ channel: '/meta/connect', clientId, connectionType: 'long-polling', advice: { timeout: 5000 } }]),
+      signal: hangUp.signal,
+    })
+    await new Promise((r) => setTimeout(r, 100))
+    const [event] = await appendAccountEvents(store, 1)
+    eventBus.publish(event!)
+    await lookingUp
+    hangUp.abort()
+    await assert.rejects(dropped, { name: 'AbortError' })
+    await new Promise((r) => setTimeout(r, 300))
+    store.getSchema = getSchema
+
+    assert.deepEqual(await connect(httpBase, clientId, 100), [event!.replayId])
+  })
+
+  it('a second connect takes over from a held one, and only it gets the event', async () => {
+    const { store, eventBus, httpBase } = await startStack()
+    const clientId = await subscribed(httpBase, -1)
+    const older = connect(httpBase, clientId, 5000)
+    await new Promise((r) => setTimeout(r, 100))
+    const newer = connect(httpBase, clientId, 5000)
+    assert.deepEqual(await older, [])
+    const [event] = await appendAccountEvents(store, 1)
+    eventBus.publish(event!)
+    assert.deepEqual(await newer, [event!.replayId])
+    assert.deepEqual(await connect(httpBase, clientId, 100), [])
+  })
+
+  it('a subscribe with replay wakes the connect already held', async () => {
+    const { store, httpBase } = await startStack()
+    const [stored] = await appendAccountEvents(store, 1)
+    const clientId = await subscribed(httpBase, -1)
+    const started = Date.now()
+    const held = connect(httpBase, clientId, 5000)
+    await new Promise((r) => setTimeout(r, 100))
+    await bayeux(httpBase, [subscribeTo(clientId, -2)])
+    assert.deepEqual(await held, [stored!.replayId])
+    assert.ok(Date.now() - started < 4000)
+  })
+
+  it('shutdown answers a held connect at once, even one that is reading the store', async () => {
+    const { store, httpBase } = await startStack()
+    const clientId = await subscribed(httpBase, -1)
+    const listEvents = store.listEvents.bind(store)
+    store.listEvents = async (...args) => {
+      await new Promise((r) => setTimeout(r, 200))
+      return listEvents(...args)
+    }
+    const started = Date.now()
+    const held = bayeux(httpBase, [{ channel: '/meta/connect', clientId, connectionType: 'long-polling', advice: { timeout: 5000 } }])
+    await new Promise((r) => setTimeout(r, 100))
+    shutdownCometd()
+    const [reply] = await held
+    assert.equal(reply.error, '403::Unknown client')
+    assert.ok(Date.now() - started < 4000)
   })
 })

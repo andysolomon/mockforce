@@ -1,6 +1,6 @@
 {
-  "commit": "e57c18f",
-  "uncommitted": true,
+  "commit": "50024e7",
+  "uncommitted": false,
   "covered": {
     "apps/server/src/http.ts": "79ed1e2ff5ebb8fbb6274391fe216e5f5e6a1c0d451bfe128a1b942e8f78f3bd",
     "apps/server/src/mockforce/admin-router.ts": "776c3f49be951674eb6040566a17b27742d98c1015b1c326e3ecc5b783e0019f",
@@ -18,5 +18,5 @@
     "apps/server/src/mockforce/router.ts": "56a1b940bb7d19cccc248228af85ab976f1503602574176309f0c74525aab8ea",
     "apps/server/src/mockforce/types.ts": "976c3b9b2ceb2b517ffa45e5088db5fa8f531c90c18c8be4c0210458846c905c"
   },
-  "claim": "3998b8d53af20ca76d7ff20bb7d2be805cad1efb51e4ea56038ef8d961ddf5c2"
+  "claim": "5f12a180416a269d841d9d44725529da0c3fbb7a4a8ddc048e2f68963990d484"
 }

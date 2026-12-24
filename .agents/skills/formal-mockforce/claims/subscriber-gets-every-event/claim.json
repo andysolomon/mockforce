@@ -37,7 +37,7 @@
     "The limits of 10,000 events held per stream and 100 per FetchResponse: no walk comes near them. The server test \"EARLIEST delivers a history longer than one stream holds in memory\" runs past both.",
     "A snapshot import: it stores events with new replay ids and publishes none, so an open stream reads them along with the next published event.",
     "Stream cancel, errors, keepalives, auth, and the topic_name check on the first FetchRequest.",
-    "CometD, which queues events from the bus and does not read them from the store.",
+    "CometD. It reads the store when the bus rings, as the stream does, but in its own code (cometd.ts), which no step runs. The server tests in streaming.test.ts cover it.",
     "Platform events published through REST or gRPC Publish: they take the same appendEvent and publish, but the bridge creates only Account records.",
     "The Avro payload of each event."
   ],

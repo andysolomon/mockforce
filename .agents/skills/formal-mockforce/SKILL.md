@@ -57,4 +57,4 @@ A break's `find` text must be in the code once. When the code around it changes,
 
 Both bridges run the server in one Node process and drive the Subscribe handler through a stream object they hold, not a gRPC socket. One stream, one topic, one org. The MemoryStore bridge creates Account records over REST. The Postgres bridge calls emitCdcEvent itself. It holds each `appendEvent` and `listEvents` call to choose when its query runs and when its reply returns, and a trigger in its own database holds each INSERT open until the walk commits it.
 
-Neither claim covers CometD. `cometd.ts` queues events from the bus instead of reading them from the store, so on Postgres it loses an event whose INSERT reply comes back after a later one's.
+Neither claim covers CometD. `cometd.ts` works the same way, reading the store when the bus rings, but it is separate code that no bridge runs. The CometD tests in `apps/server/test/streaming.test.ts` check it, on MemoryStore.

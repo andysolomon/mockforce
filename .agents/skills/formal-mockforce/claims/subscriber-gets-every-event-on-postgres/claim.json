@@ -44,7 +44,7 @@
     "A snapshot import: it stores events with new replay ids and publishes none, so an open stream reads them along with the next published event.",
     "A second stream, other topics and other orgs.",
     "Stream cancel, errors, keepalives, auth, and the topic_name check on the first FetchRequest.",
-    "CometD, which queues events from the bus and does not read them from the store.",
+    "CometD. It reads the store when the bus rings, as the stream does, but in its own code (cometd.ts), which no step runs. The server tests in streaming.test.ts cover it.",
     "Platform events published through REST or gRPC Publish.",
     "The Avro payload of each event."
   ],

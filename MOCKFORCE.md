@@ -94,6 +94,7 @@ Bayeux long-polling for jsforce Streaming and the EMP Connector:
 - Meta channels: `/meta/handshake`, `/meta/connect` (held up to the client's `advice.timeout`, at most 110 s), `/meta/subscribe`, `/meta/unsubscribe`, `/meta/disconnect`.
 - Channels: `/data/<X>ChangeEvent`, `/data/ChangeEvents` and `/event/<X>__e`. PushTopic (`/topic/...`) is not implemented.
 - Replay extension: `-1` (new events only), `-2` (all stored events), or a replay id to resume after.
+- Delivery: each connect reads the events stored after the last one sent on each channel, in replay-id order and at most 1,000 at a time. The next connect brings the rest.
 
 ### Webhooks
 

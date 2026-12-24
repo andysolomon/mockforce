@@ -10,7 +10,8 @@ import type { EventMessage, MockforceStore } from './types.ts'
 export const COMETD_MAX_CONNECT_TIMEOUT_MS = 110_000
 /** A client with no request for this long (and no held connect) is forgotten. */
 const CLIENT_IDLE_MS = COMETD_MAX_CONNECT_TIMEOUT_MS + 60_000
-const MAX_QUEUED_EVENTS = 1000
+/** Most events one `/meta/connect` brings; the next connect brings the ones after them. */
+const MAX_EVENTS_PER_CONNECT = 1000
 
 const SERVER_ADVICE = { reconnect: 'retry', interval: 0, timeout: COMETD_MAX_CONNECT_TIMEOUT_MS } as const
 const HANDSHAKE_ADVICE = { reconnect: 'handshake', interval: 0 } as const
@@ -27,14 +28,16 @@ interface BayeuxMessage {
 interface ClientSubscription {
   readonly channel: string
   readonly topic: string
-  /** Highest replay id queued for this subscription (history/live dedupe). */
-  highestQueued: number
-  unsubscribe: (() => void) | undefined
+  /** Replay id of the last event sent on this channel; at first, the one the subscription starts after. */
+  lastSentReplayId: number
+  readonly unsubscribe: (() => void) | undefined
 }
 
-interface QueuedEvent {
-  readonly channel: string
-  readonly event: EventMessage
+/** A stored event and the message that delivers it on one of the client's channels. */
+interface Delivery {
+  readonly sub: ClientSubscription
+  readonly replayId: number
+  readonly message: unknown
 }
 
 interface CometdClient {
@@ -43,8 +46,12 @@ interface CometdClient {
   readonly store: MockforceStore
   readonly eventBus: MockforceEventBus | undefined
   readonly subscriptions: Map<string, ClientSubscription>
-  readonly queue: QueuedEvent[]
   readonly schemaIds: Map<string, string>
+  /** Counts `/meta/connect` requests. Only the newest one may bring events. */
+  connects: number
+  /** An event was stored, or a subscription added, since the last read of the store began. */
+  rung: boolean
+  /** Wakes the held connect. */
   waiter: (() => void) | undefined
   idleTimer: NodeJS.Timeout | undefined
   closed: boolean
@@ -73,6 +80,11 @@ export function shutdownCometd(): void {
  * - `/meta/subscribe` → `/data/<X>ChangeEvent`, `/data/ChangeEvents`, `/event/<X>__e`, with the
  *   replay extension `ext.replay: {"<channel>": -1 | -2 | <replayId>}`
  * - `/meta/unsubscribe`, `/meta/disconnect`
+ *
+ * The store is the only source of events. A publish on the bus only wakes the held connect, and
+ * each connect reads what comes after the last event sent on each channel. So replies from
+ * Postgres that come back in any order can't drop, repeat or reorder a channel's events, and
+ * an event counts as sent only once it is in a reply to a client that is still there.
  *
  * Both `POST /cometd/XX.X` and `POST /cometd/XX.X/<handshake|connect|subscribe|…>` are accepted;
  * the body is a JSON array of messages (or a single message).
@@ -164,8 +176,9 @@ function handshake(ctx: ApiContext, msg: BayeuxMessage): unknown {
     store: ctx.store,
     eventBus: ctx.eventBus,
     subscriptions: new Map(),
-    queue: [],
     schemaIds: new Map(),
+    connects: 0,
+    rung: false,
     waiter: undefined,
     idleTimer: undefined,
     closed: false,
@@ -194,36 +207,48 @@ async function answerConnect(
   const client = lookupClient(ctx, msg)
   if (client === undefined) return [unknownClient(msg)]
 
-  if (client.queue.length === 0 && timeoutMs > 0) {
-    // Release a previously held connect of the same client (Bayeux allows one at a time).
-    client.waiter?.()
-    if (client.idleTimer !== undefined) clearTimeout(client.idleTimer)
-    client.idleTimer = undefined
-    await new Promise<void>((resolveWait) => {
-      let done = false
-      const finish = () => {
-        if (done) return
-        done = true
-        clearTimeout(timer)
-        response.off('close', finish)
-        if (client.waiter === finish) client.waiter = undefined
-        resolveWait()
-      }
-      const timer = setTimeout(finish, timeoutMs)
-      client.waiter = finish
-      response.once('close', finish)
-    })
+  // Bayeux allows one connect at a time: a held one is answered now, without events.
+  const turn = ++client.connects
+  client.waiter?.()
+  touch(client)
+
+  const isCurrent = () => !client.closed && client.connects === turn && !response.destroyed
+  const deadline = Date.now() + timeoutMs
+  let events: unknown[] = []
+  while (isCurrent()) {
+    client.rung = false
+    const deliveries = await readDeliveries(client)
+    // From here to the hold nothing awaits, so no other connect or bell can come in between.
+    if (!isCurrent()) break
+    events = markSent(client, deliveries)
+    const left = deadline - Date.now()
+    if (events.length > 0 || left <= 0) break
+    if (!client.rung) await hold(client, left, response)
   }
 
   if (client.closed) {
     return [{ ...replyBase(msg), channel: '/meta/connect', clientId: client.id, successful: false, error: '403::Unknown client', advice: HANDSHAKE_ADVICE }]
   }
   touch(client)
-  const events = await drain(client)
   return [
     ...events,
     { ...replyBase(msg), channel: '/meta/connect', clientId: client.id, successful: true, advice: SERVER_ADVICE },
   ]
+}
+
+/** Resolves when the client's bell rings, the time is up or the request is gone. */
+function hold(client: CometdClient, timeoutMs: number, response: ServerResponse): Promise<void> {
+  return new Promise((resolveHold) => {
+    const finish = () => {
+      clearTimeout(timer)
+      response.off('close', finish)
+      if (client.waiter === finish) client.waiter = undefined
+      resolveHold()
+    }
+    const timer = setTimeout(finish, timeoutMs)
+    client.waiter = finish
+    response.once('close', finish)
+  })
 }
 
 async function subscribe(ctx: ApiContext, msg: BayeuxMessage): Promise<unknown[]> {
@@ -254,32 +279,19 @@ async function subscribe(ctx: ApiContext, msg: BayeuxMessage): Promise<unknown[]
       continue
     }
 
+    // -1 starts after the newest event in the store now, -2 before the oldest.
     const replayFrom = replayExt.get(channel.toLowerCase()) ?? -1
+    const lastSentReplayId = replayFrom === -1 ? await newestReplayId(client, topic) : Math.max(0, replayFrom)
+    if (client.closed) return [unknownClient(msg)]
     removeSubscription(client, channel)
-    const sub: ClientSubscription = { channel, topic, highestQueued: 0, unsubscribe: undefined }
-    client.subscriptions.set(channel.toLowerCase(), sub)
-
-    // Follow live events BEFORE reading history; buffer them until history is queued.
-    let buffer: EventMessage[] | undefined = []
-    sub.unsubscribe = client.eventBus?.subscribe(client.orgSlug, topic, (ev) => {
-      if (buffer !== undefined) buffer.push(ev)
-      else enqueue(client, sub, ev)
+    client.subscriptions.set(channel.toLowerCase(), {
+      channel,
+      topic,
+      lastSentReplayId,
+      unsubscribe: client.eventBus?.subscribe(client.orgSlug, topic, () => ring(client)),
     })
-    try {
-      if (replayFrom === -1) {
-        const history = await client.store.listEvents(client.orgSlug, { topic })
-        sub.highestQueued = history[history.length - 1]?.replayId ?? 0
-      } else {
-        const after = replayFrom === -2 ? 0 : Math.max(0, replayFrom)
-        sub.highestQueued = after
-        for (const ev of await client.store.listEvents(client.orgSlug, { topic, afterReplayId: after })) {
-          enqueue(client, sub, ev)
-        }
-      }
-      for (const ev of buffer.sort((a, b) => a.replayId - b.replayId)) enqueue(client, sub, ev)
-    } finally {
-      buffer = undefined
-    }
+    // The store may already hold events for a connect that is held now.
+    ring(client)
     replies.push({ ...base, successful: true })
   }
   return replies
@@ -343,7 +355,6 @@ function removeClient(client: CometdClient): void {
   clients.delete(client.id)
   for (const sub of client.subscriptions.values()) sub.unsubscribe?.()
   client.subscriptions.clear()
-  client.queue.length = 0
   if (client.idleTimer !== undefined) clearTimeout(client.idleTimer)
   client.idleTimer = undefined
   client.waiter?.()
@@ -355,38 +366,66 @@ function removeSubscription(client: CometdClient, channel: string): void {
   if (existing === undefined) return
   existing.unsubscribe?.()
   client.subscriptions.delete(key)
-  for (let i = client.queue.length - 1; i >= 0; i--) {
-    if (client.queue[i]!.channel.toLowerCase() === key) client.queue.splice(i, 1)
-  }
 }
 
-function enqueue(client: CometdClient, sub: ClientSubscription, event: EventMessage): void {
-  if (client.closed || event.replayId <= sub.highestQueued) return
-  if (client.subscriptions.get(sub.channel.toLowerCase()) !== sub) return
-  sub.highestQueued = event.replayId
-  client.queue.push({ channel: sub.channel, event })
-  if (client.queue.length > MAX_QUEUED_EVENTS) client.queue.shift()
+/** Tells the client's connect to read the store again. */
+function ring(client: CometdClient): void {
+  client.rung = true
   client.waiter?.()
 }
 
-async function drain(client: CometdClient): Promise<unknown[]> {
-  const items = client.queue.splice(0, client.queue.length)
-  const out: unknown[] = []
-  for (const { channel, event } of items) {
-    out.push({
-      channel,
-      data: {
-        schema: await schemaIdFor(client, event.topic),
-        payload: cometdPayload(event),
-        event: {
-          replayId: event.replayId,
-          ...(event.eventType === 'platform_event' ? { EventUuid: eventUuid(event) } : {}),
-          createdDate: event.createdAt,
-        },
-      },
-    })
+async function newestReplayId(client: CometdClient, topic: string): Promise<number> {
+  const stored = await client.store.listEvents(client.orgSlug, { topic })
+  return stored[stored.length - 1]?.replayId ?? 0
+}
+
+/** The events after the last one sent on each channel, in replay-id order, as far as one connect has room. */
+async function readDeliveries(client: CometdClient): Promise<Delivery[]> {
+  const found = await Promise.all(
+    [...client.subscriptions.values()].map(async (sub) => {
+      const events = await client.store.listEvents(client.orgSlug, {
+        topic: sub.topic,
+        afterReplayId: sub.lastSentReplayId,
+        limit: MAX_EVENTS_PER_CONNECT,
+      })
+      return events.map((event) => ({ sub, event }))
+    }),
+  )
+  const next = found
+    .flat()
+    .sort((a, b) => a.event.replayId - b.event.replayId)
+    .slice(0, MAX_EVENTS_PER_CONNECT)
+  const out: Delivery[] = []
+  for (const { sub, event } of next) {
+    out.push({ sub, replayId: event.replayId, message: await eventMessage(client, sub.channel, event) })
   }
   return out
+}
+
+/** Moves each channel past its deliveries and returns their messages, without channels dropped since the read. */
+function markSent(client: CometdClient, deliveries: readonly Delivery[]): unknown[] {
+  const messages: unknown[] = []
+  for (const { sub, replayId, message } of deliveries) {
+    if (client.subscriptions.get(sub.channel.toLowerCase()) !== sub) continue
+    sub.lastSentReplayId = replayId
+    messages.push(message)
+  }
+  return messages
+}
+
+async function eventMessage(client: CometdClient, channel: string, event: EventMessage): Promise<unknown> {
+  return {
+    channel,
+    data: {
+      schema: await schemaIdFor(client, event.topic),
+      payload: cometdPayload(event),
+      event: {
+        replayId: event.replayId,
+        ...(event.eventType === 'platform_event' ? { EventUuid: eventUuid(event) } : {}),
+        createdDate: event.createdAt,
+      },
+    },
+  }
 }
 
 async function schemaIdFor(client: CometdClient, topic: string): Promise<string> {
